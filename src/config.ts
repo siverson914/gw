@@ -54,7 +54,7 @@ export interface RawConfig {
   resumeArgs?: string[];               // extra launcher args when RESUMING a session, to continue the prior
                                        // conversation (default: ["--continue"], for the claude launcher). Set
                                        // [] for a launcher with no resume concept; --no-continue skips it per-run.
-  namer?: string;                      // command that titles a session from its prompt (default: claude --model claude-haiku-4-5)
+  namer?: string;                      // command that titles a session from its prompt (default: claude --model claude-haiku-5-5)
   defaultAgent?: string;               // agent preselected by gw start (default: "claude")
   agents?: Record<string, RawAgentCfg>;// launch/resume/model presets shown in gw start
   brandColor?: string;                 // hex, for the banner + prompt box (default: Porsche orange #f26522)
@@ -112,16 +112,16 @@ export interface Workspace {
 
 export const DEFAULT_LAUNCHER = 'claude --permission-mode auto';
 export const DEFAULT_RESUME_ARGS = ['--continue']; // claude: continue the worktree's prior conversation
-export const DEFAULT_NAMER = 'claude --model claude-haiku-4-5';
+export const DEFAULT_NAMER = 'claude --model claude-haiku-5-5';
 export const DEFAULT_BRAND = '#f26522'; // Porsche Signal Orange
 export const DEFAULT_AGENTS: Record<string, Required<RawAgentCfg>> = {
   claude: {
     launcher: DEFAULT_LAUNCHER,
     resumeLauncher: `${DEFAULT_LAUNCHER} --continue`,
     // Full model ids (not bare aliases) so a session's launch line always shows
-    // the exact version being run: Fable 5.1, Opus 5.5, Sonnet 5, Haiku 4.5.
-    models: ['claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5', 'claude-haiku-4-5'],
-    defaultModel: 'claude-sonnet-5',
+    // the exact version being run: Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5.
+    models: ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+    defaultModel: 'claude-sonnet-5-5',
     modelFlag: '--model',
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'], // `claude --help`: --effort choices
     defaultEffort: null,
@@ -138,8 +138,8 @@ export const DEFAULT_AGENTS: Record<string, Required<RawAgentCfg>> = {
     // under `-a never` those writes fail silently back to the model instead of prompting.
     launcher: 'codex --ask-for-approval never --sandbox danger-full-access',
     resumeLauncher: 'codex resume --last --ask-for-approval never --sandbox danger-full-access',
-    models: ['gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-terra'],
-    defaultModel: 'gpt-6-sol',
+    models: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-luna', 'gpt-6.1-terra'],
+    defaultModel: 'gpt-6.1-sol',
     modelFlag: '--model',
     // Union across the served models (`codex debug models`); max exists on gpt-6/5.6,
     // ultra only on astra/sol/terra (the luna models cap at max).
@@ -150,11 +150,11 @@ export const DEFAULT_AGENTS: Record<string, Required<RawAgentCfg>> = {
   grok: {
     launcher: 'grok --permission-mode auto',
     resumeLauncher: 'grok --permission-mode auto --continue',
-    models: ['grok-4.6', 'grok-4.5'], // `grok models` — the CLI proxy serves this list per login
-    defaultModel: 'grok-4.6',
+    models: ['grok-4.7', 'grok-4.6'], // `grok models`: the CLI proxy serves this list per login
+    defaultModel: 'grok-4.7',
     modelFlag: '--model',
-    efforts: ['low', 'medium', 'high', 'xhigh'], // ~/.grok/models_cache.json reasoning_efforts; xhigh is grok-4.6 only
-    defaultEffort: null, // the CLI's own default for grok-4.6 is high
+    efforts: ['low', 'medium', 'high', 'xhigh'], // ~/.grok/models_cache.json reasoning_efforts (xhigh on grok-4.6 and 4.7)
+    defaultEffort: null, // the CLI's own default for grok-4.7 is high
     effortFlag: '--reasoning-effort',
   },
   agy: {

@@ -4,6 +4,13 @@ Changes to the built-in agent model lists in `src/config.ts` (`DEFAULT_AGENTS`),
 
 `scripts/model-check.ts` runs daily and raises a desktop alert when a provider's lineup changes (its own log: `~/.local/state/gw/model-check.md`). When you act on one, record it here.
 
+## 2026-11-22
+
+- **Claude:** `claude-fable-5-1` → `claude-fable-5-2`, `claude-sonnet-5` → `claude-sonnet-5-5` (now the default), `claude-haiku-4-5` → `claude-haiku-5-5` (also the namer and the `haiku` inference). Opus 5.5 unchanged.
+- **Codex:** `gpt-6-sol` → `gpt-6.1-sol` (default), `gpt-5.6-terra` → `gpt-6.1-terra`. Astra and luna unchanged.
+- **Grok:** added `grok-4.7` as the default, dropped `grok-4.5`. List is now `grok-4.7`, `grok-4.6`.
+- **agy:** unchanged. Not installed here.
+
 ## 2026-09-24
 
 - **Claude:** `claude-opus-5` → `claude-opus-5-5`. Fable 5.1, Sonnet 5, Haiku 4.5 unchanged.

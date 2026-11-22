@@ -9,7 +9,7 @@
  *   │ fix the thing where…█                    │
  *   │                                          │
  *   ╰──────────────────────────────────────────╯
- *    Model: claude-sonnet-5 · high effort  (Claude)
+ *    Model: claude-sonnet-5-5 · high effort  (Claude)
  *    [ Go ]  [ Cancel ]  [ Change model ]
  *    Tab: move · Enter: newline · Ctrl+D: Go · Ctrl+C: cancel
  *
@@ -21,10 +21,10 @@
  * effort axis), each list numbered one option per line:
  *
  *    Provider:                Claude model:            Effort:
- *     1: Claude                1: claude-fable-5-1      1: default
+ *     1: Claude                1: claude-fable-5-2      1: default
  *     2: Codex                 2: claude-opus-5-5       2: low
- *     3: Grok                  3: claude-sonnet-5       3: medium
- *     4: Agy                   4: claude-haiku-4-5      ...
+ *     3: Grok                  3: claude-sonnet-5-5       3: medium
+ *     4: Agy                   4: claude-haiku-5-5      ...
  *
  * In a list: press the number to choose in a single keystroke, or move with
  * ↑/↓ (letters jump to the next match) and confirm with Enter or Tab. Esc,
