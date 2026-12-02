@@ -51,8 +51,22 @@ export function run(cmd: string, args: string[], o: { cwd?: string; timeoutMs?: 
  *  silently ignored and native addons built for 24 failed to load. With mise on PATH,
  *  `mise exec -C <cwd> --` re-resolves node/just/etc. from the worktree's own version
  *  files. Without mise, the command runs unchanged. */
-export function toolchainArgv(cmd: string[], cwd: string, mise: string | null = findOnPath('mise')): string[] {
-  return mise ? [mise, 'exec', '-C', cwd, '--', ...cmd] : cmd;
+// A gate runs under its worktree's own toolchain (.nvmrc, mise.toml) through
+// `mise exec`. Two things inherited from the caller used to defeat that, so a gate
+// pinned to node 24 silently ran on the system node:
+//  - __MISE_* state from an activated shell or a shim (__MISE_SHIM=1 makes a nested
+//    `mise exec` skip the toolchain outright);
+//  - mise's own entries already on PATH: `mise exec` puts the pinned versions where
+//    its old entries were, and when /usr/bin comes before those (Omarchy) the system
+//    node wins. Dropping them lets `mise exec` put the toolchain first; it adds the
+//    global tools (just, aws, ...) back itself.
+export function toolchainArgv(cmd: string[], cwd: string, mise: string | null = findOnPath('mise'),
+  env: NodeJS.ProcessEnv = process.env): string[] {
+  if (!mise) return cmd;
+  const own = (d: string) => /\/mise\/(installs|shims)(\/|$)/.test(d);
+  const pathVar = (env.PATH ?? '').split(path.delimiter).filter((d) => d && !own(d)).join(path.delimiter);
+  const unset = Object.keys(env).filter((k) => k.startsWith('__MISE_')).sort().flatMap((k) => ['-u', k]);
+  return ['env', ...unset, `PATH=${pathVar}`, mise, 'exec', '-C', cwd, '--', ...cmd];
 }
 
 export function findOnPath(bin: string): string | null {

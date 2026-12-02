@@ -213,8 +213,9 @@ test('a hung gate is reported as a TIMEOUT, not "exit null"', async () => {
 });
 
 test('toolchainArgv wraps a gate in `mise exec -C <worktree>` only when mise exists', () => {
-  assert.deepStrictEqual(toolchainArgv(['just', 'test-fast'], '/w/platform', '/usr/bin/mise'),
-    ['/usr/bin/mise', 'exec', '-C', '/w/platform', '--', 'just', 'test-fast']);
+  const env = { PATH: '/home/u/.local/share/mise/installs/node/latest/bin:/usr/bin:/home/u/.local/share/mise/shims:/opt/x', __MISE_SHIM: '1', __MISE_DIFF: 'x', MISE_ENV: 'keep' };
+  assert.deepStrictEqual(toolchainArgv(['just', 'test-fast'], '/w/platform', '/usr/bin/mise', env),
+    ['env', '-u', '__MISE_DIFF', '-u', '__MISE_SHIM', 'PATH=/usr/bin:/opt/x', '/usr/bin/mise', 'exec', '-C', '/w/platform', '--', 'just', 'test-fast']);
   assert.deepStrictEqual(toolchainArgv(['just', 'test-fast'], '/w/platform', null), ['just', 'test-fast']);
 });
 
