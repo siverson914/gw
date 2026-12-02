@@ -16,7 +16,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { makeFixture, gw, git, startSession, cleanupFixtures, writeConfig } from './fixture.js';
+import { makeFixture, gw, git, sh, startSession, cleanupFixtures, writeConfig } from './fixture.js';
 import { parseId, slugify, toolchainArgv, findOnPath, globToRegExp, matchingFiles } from '../src/lib/worktrees.js';
 
 after(cleanupFixtures);
@@ -950,4 +950,30 @@ test('hooks: start, land, fail and abort each run every executable hook with the
   assert.strictEqual(a.code, 0, a.stderr);
   e = events();
   assert.deepStrictEqual(e.slice(3).map((x) => [x.event, x.id]), [['start', id2], ['abort', id2]]);
+});
+
+test('size: files, lines, areas and tests per repo, committed and uncommitted, new files included', async () => {
+  const fx = makeFixture({ repos: { a: {}, b: {}, c: {} } });
+  const id = JSON.parse((await gw(fx, ['start', '--prompt', 'x', '--name', 'big', '--json'])).stdout).id;
+  const a = fx.wt(id, 'a');
+  fs.mkdirSync(path.join(a, 'src'));
+  fs.writeFileSync(path.join(a, 'src', 'one.ts'), 'a\nb\nc\n');
+  sh('git', ['add', '-A'], a);
+  sh('git', ['commit', '-qm', 'one'], a);
+  fs.writeFileSync(path.join(a, 'notes.md'), 'x\ny\n');                  // new, untracked
+  fs.mkdirSync(path.join(fx.wt(id, 'b'), 'test'));
+  fs.writeFileSync(path.join(fx.wt(id, 'b'), 'test', 'retry.test.ts'), 'it\n');
+  const r = await gw(fx, ['size', id, '--json']);
+  assert.strictEqual(r.code, 0, r.stderr);
+  const got = JSON.parse(r.stdout);
+  assert.strictEqual(got.id, id);
+  assert.deepStrictEqual(got.repos, [
+    { repo: 'a', files: 2, added: 5, deleted: 0, areas: ['.', 'src'], tests: false },
+    { repo: 'b', files: 1, added: 1, deleted: 0, areas: ['test'], tests: true },
+  ]);
+  assert.deepStrictEqual(got.total, { files: 3, added: 6, deleted: 0 });
+  assert.strictEqual(got.tests, true);
+  const plain = await gw(fx, ['size', id]);
+  assert.match(plain.stdout, /^total\t3 files\t\+6 -0\ttests$/m);
+  assert.notStrictEqual((await gw(fx, ['size', 'WT-999'])).code, 0);
 });

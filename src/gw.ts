@@ -821,6 +821,59 @@ async function showSessionDiff(session: string, branch: string): Promise<void> {
   if (!any) log(`no changes to land in ${session}.`);
 }
 
+// ── size ── how big a session's change is, per repo and in total: files, lines added
+// and deleted (committed work plus uncommitted edits and new files, vs the merge base
+// with origin/<base>, the same diff `gw done --show` prints), the top-level areas it
+// touches, and whether any test file changed. Read-only and offline (no fetch), so a
+// watcher can ask often. A size is a fact, not a verdict: what counts as too big is
+// the caller's call.
+const TEST_FILE = /(^|\/)(tests?|__tests__|specs?|testdata)\/|[._-](test|spec)\.[a-z0-9]+$|_test\.go$|Tests?\.swift$|Test\.(kt|java)$/;
+interface RepoSize { repo: string; files: number; added: number; deleted: number; areas: string[]; tests: boolean }
+async function sessionSize(session: string): Promise<RepoSize[]> {
+  const out: RepoSize[] = [];
+  for (const repo of REPO_KEYS) {
+    const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
+    if (!fs.existsSync(path.join(wt, '.git'))) continue;
+    const base = REPOS[repo].base;
+    const mergeBase = await gitOut(wt, ['merge-base', `origin/${base}`, 'HEAD']) || `origin/${base}`;
+    const rows: Array<[number, number, string]> = [];
+    for (const line of (await gitOut(wt, ['diff', '--numstat', mergeBase])).split('\n')) {
+      const [a, d, ...f] = line.split('\t');
+      if (!f.length) continue;
+      rows.push([parseInt(a, 10) || 0, parseInt(d, 10) || 0, f.join('\t')]);
+    }
+    for (const f of (await gitOut(wt, ['ls-files', '--others', '--exclude-standard'])).split('\n')) {
+      if (!f) continue;
+      let lines = 0;
+      try { const b = fs.readFileSync(path.join(wt, f)); if (!b.includes(0)) lines = b.toString('utf8').split('\n').length - (b.at(-1) === 10 ? 1 : 0); } catch { /* unreadable */ }
+      rows.push([lines, 0, f]);
+    }
+    if (!rows.length) continue;
+    const areas = [...new Set(rows.map(([, , f]) => (f.includes('/') ? f.split('/')[0] : '.')))].sort();
+    out.push({
+      repo, files: rows.length, added: rows.reduce((n, r) => n + r[0], 0), deleted: rows.reduce((n, r) => n + r[1], 0),
+      areas, tests: rows.some(([, , f]) => TEST_FILE.test(f)),
+    });
+  }
+  return out;
+}
+
+async function cmdSize(flags: Flags): Promise<void> {
+  const session = resolveSession(flags);
+  if (!session) die('no gw session: run it from inside a session worktree, or pass the session id (gw size WT-NNN).');
+  if (!listSessions(WORKTREES_DIR).includes(session)) die(`no session ${session}`);
+  const repos = await sessionSize(session);
+  const total = { files: 0, added: 0, deleted: 0 };
+  for (const r of repos) { total.files += r.files; total.added += r.added; total.deleted += r.deleted; }
+  const tests = repos.some((r) => r.tests);
+  if (flags.json) process.stdout.write(JSON.stringify({ id: session, repos, total, tests }) + '\n');
+  else {
+    for (const r of repos) process.stdout.write(`${r.repo}\t${r.files} files\t+${r.added} -${r.deleted}\t${r.areas.join(',')}${r.tests ? '\ttests' : ''}\n`);
+    process.stdout.write(`total\t${total.files} files\t+${total.added} -${total.deleted}${tests ? '\ttests' : '\tno tests'}\n`);
+  }
+  emit('NONE');
+}
+
 // Build the squash message when no -m was passed — i.e. a manual `gw done`, NOT the
 // /done skill (which composes a real, descriptive message). Prefer the branch's own
 // non-`wip:` commit subjects (subject = first, body = the rest as bullets); if the
@@ -1762,6 +1815,7 @@ const HELP = `gw — Grove Workspace
                                               in agent mode without --yes)
   gw status [--json]                          cross-repo + worktree status
   gw ready [--json]                           done-done check (safe to deploy?)
+  gw size [WT-id] [--json]                    how big a session's change is: files, lines, areas, tests
   gw prune [--older-than 2d] [--dry-run]      remove landed, idle sessions
   gw relink [WT-id|--all]                     re-sync worktree node_modules links with
                                               the canonical install (run after npm
@@ -1792,9 +1846,10 @@ const flags = parseFlags(rest);
     case 'abort': return cmdAbort(flags);
     case 'status': return cmdStatus(flags);
     case 'ready': return cmdReady(flags);
+    case 'size': return cmdSize(flags);
     case 'prune': return cmdPrune(flags);
     case 'relink': return cmdRelink(flags);
     case 'setup': return cmdSetup();
-    default: die(`unknown subcommand "${sub}". use: install | doctor | init | start | done | abort | status | ready | prune | relink | setup`);
+    default: die(`unknown subcommand "${sub}". use: install | doctor | init | start | done | abort | status | ready | size | prune | relink | setup`);
   }
 })().catch((e) => die(e instanceof Error ? e.message : String(e)));
