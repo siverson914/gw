@@ -901,3 +901,53 @@ test('setup installs the write guard into .claude/settings.json once, keeping ot
   assert.equal(s.hooks.Stop[0].hooks[0].command, 'echo stop');
   assert.deepStrictEqual(s.permissions, { allow: ['Bash(ls)'] });
 });
+
+// ── hooks ────────────────────────────────────────────────────────────────────
+
+test('hooks: start, land, fail and abort each run every executable hook with the event as JSON', async () => {
+  const fx = makeFixture({ repos: { a: {}, b: { gate: ['bash', '-c', 'test ! -f fail-me'] } } });
+  const dir = path.join(fx.root, 'hooks');
+  fs.mkdirSync(dir);
+  const log = path.join(fx.root, 'hook.log');
+  fs.writeFileSync(path.join(dir, 'record'), `#!/bin/sh\n{ printf '%s ' "$1"; cat; echo; } >> '${log}'\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'broken'), '#!/bin/sh\nexit 3\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'README'), 'not executable, skipped\n');
+  const env = { GW_HOOKS_DIR: dir };
+  const events = () => fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => {
+    const i = l.indexOf(' ');
+    return { arg: l.slice(0, i), ...JSON.parse(l.slice(i + 1)) };
+  });
+
+  const s = await gw(fx, ['start', '--prompt', 'add retry', '--name', 'retry', '--json'], { env });
+  assert.strictEqual(s.code, 0, s.stderr);
+  assert.match(s.stderr, /hook broken \(start\) failed: exit 3/); // logged, never fatal
+  const id = JSON.parse(s.stdout).id;
+  let e = events();
+  assert.strictEqual(e.length, 1);
+  assert.deepStrictEqual([e[0].arg, e[0].event, e[0].id, e[0].title, e[0].agent, e[0].workspace], ['start', 'start', id, 'retry', 'claude', path.basename(fx.root)]);
+  assert.deepStrictEqual(e[0].repos, ['a', 'b']);
+  assert.strictEqual(e[0].dir, path.join(fx.root, '.worktrees', id));
+
+  fs.writeFileSync(path.join(fx.wt(id, 'b'), 'fail-me'), 'x\n');
+  const f = await gw(fx, ['done', id, '-m', 'retry'], { env });
+  assert.notStrictEqual(f.code, 0);
+  e = events();
+  assert.strictEqual(e[1].event, 'fail');
+  assert.strictEqual(e[1].id, id);
+  assert.match(e[1].error, /\[b\] gate failed/);
+
+  fs.rmSync(path.join(fx.wt(id, 'b'), 'fail-me'));
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'retry.txt'), 'x\n');
+  const d = await gw(fx, ['done', id, '-m', 'retry'], { env });
+  assert.strictEqual(d.code, 0, d.stderr);
+  e = events();
+  assert.strictEqual(e.length, 3);
+  // b counts too: the failed attempt committed (and the fix removed) fail-me there.
+  assert.deepStrictEqual([e[2].event, e[2].id, e[2].repos], ['land', id, ['a', 'b']]);
+
+  const id2 = JSON.parse((await gw(fx, ['start', '--prompt', 'x', '--name', 'gone', '--json'], { env })).stdout).id;
+  const a = await gw(fx, ['abort', id2, '--in-claude', '--yes'], { env });
+  assert.strictEqual(a.code, 0, a.stderr);
+  e = events();
+  assert.deepStrictEqual(e.slice(3).map((x) => [x.event, x.id]), [['start', id2], ['abort', id2]]);
+});

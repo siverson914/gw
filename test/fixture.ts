@@ -121,7 +121,8 @@ export function gw(fx: Fixture, args: string[], opts: { cwd?: string; env?: Reco
     const { GW_BASE: _leakedBase, GW_CHANGED_FILES: _leakedChanged, ...inheritedEnv } = process.env;
     const child = spawn(TSX, [GW_TS, ...args], {
       cwd: opts.cwd ?? fx.root,
-      env: { ...inheritedEnv, ...GIT_ENV, GW_ROOT: fx.root, GW_OUT: out, ...opts.env },
+      // GW_HOOKS_DIR: never this machine's real hooks (the Control agent's) from a test.
+      env: { ...inheritedEnv, ...GIT_ENV, GW_ROOT: fx.root, GW_OUT: out, GW_HOOKS_DIR: path.join(fx.root, '.no-hooks'), ...opts.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '', stderr = '';

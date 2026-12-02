@@ -127,7 +127,34 @@ function bind(w: Workspace): void {
 }
 
 function log(s: string): void { process.stderr.write(`gw: ${s}\n`); }
-function die(msg: string): never { process.stderr.write(`gw: ${msg}\n`); process.exit(1); }
+function die(msg: string): never {
+  process.stderr.write(`gw: ${msg}\n`);
+  if (landing) { const id = landing; landing = null; fireHook('fail', { id, error: msg }); }
+  process.exit(1);
+}
+
+// ── hooks ── every executable in the hooks dir runs on a session event, so a tool
+// watching sessions (the Gipity Control agent) hears at once instead of polling:
+//   start  a new session was created (before its agent launches)
+//   land   `gw done` landed every changed repo and removed the session
+//   fail   `gw done` stopped (a gate failed, a repo didn't land, ...)
+//   abort  `gw abort` discarded the session
+// Each runs as `<hook> <event>` with one JSON object on stdin, at most 5 s, and can
+// never change what gw does: a missing, slow or failing hook is logged and ignored.
+// The dir is per machine, not per workspace: GW_HOOKS_DIR, else ~/.local/share/gw/hooks.
+let landing: string | null = null; // the session `gw done` is landing, for a `fail` hook
+function hooksDir(): string { return process.env.GW_HOOKS_DIR || path.join(os.homedir(), '.local', 'share', 'gw', 'hooks'); }
+function fireHook(event: 'start' | 'land' | 'fail' | 'abort', data: Record<string, unknown>): void {
+  let names: string[];
+  try { names = fs.readdirSync(hooksDir()).sort(); } catch { return; }
+  const input = JSON.stringify({ event, at: new Date().toISOString(), workspace: path.basename(REPO_ROOT ?? ''), root: REPO_ROOT ?? null, ...data });
+  for (const name of names) {
+    const file = path.join(hooksDir(), name);
+    try { const st = fs.statSync(file); if (!st.isFile() || !(st.mode & 0o111)) continue; } catch { continue; }
+    const r = spawnSync(file, [event], { input, timeout: 5000, stdio: ['pipe', 'ignore', 'pipe'], encoding: 'utf8' });
+    if (r.error || r.status !== 0) log(`hook ${name} (${event}) failed: ${r.error ? r.error.message : `exit ${r.status}`}${r.stderr ? `: ${r.stderr.trim().slice(0, 200)}` : ''}`);
+  }
+}
 
 // ── pretty output ── color only on a real TTY, so piped/CI output stays clean.
 const TTY = process.stderr.isTTY;
@@ -550,6 +577,7 @@ async function cmdStart(flags: Flags): Promise<void> {
   log(`started ${id} (gw/${id}) across ${REPO_KEYS.join(', ')} with ${agentKey}${desc ? ` on ${desc}` : ''}`);
   if (agentKey === 'claude') seedMcpApproval(sessionDir(WORKTREES_DIR, id));
   const launcher = launchArgv(agent, agent.launcher, selected);
+  fireHook('start', { id, title: slug, dir: sessionDir(WORKTREES_DIR, id), repos: REPO_KEYS, agent: agentKey });
   if (noLaunch(flags)) { reportSession(flags, id, selected, launcher, false); return; }
   if (herdr) { launchInHerdr(flags, id, selected, launcher, prompt ? wrapPrompt(id, prompt) : '', false); return; }
   emit('CD_AND_LAUNCH', sessionDir(WORKTREES_DIR, id), prompt ? b64(wrapPrompt(id, prompt)) : '', b64(launcher.join('\n')));
@@ -586,6 +614,7 @@ async function cmdDone(flags: Flags): Promise<void> {
   // `--show`: read-only preview of what would land, per repo, so the /done skill can
   // compose a real commit message. Nothing is staged permanently, gated, or merged.
   if (flags.show) return showSessionDiff(session, branch);
+  if (!flags.dryRun) landing = session; // any die() from here on fires the `fail` hook
 
   // Reap any ephemeral land worktrees a crashed `gw done` left behind, in every repo.
   for (const repo of REPO_KEYS) await sweepLandTmp(REPOS[repo].dir);
@@ -630,7 +659,12 @@ async function cmdDone(flags: Flags): Promise<void> {
     }
   }
 
-  if (!pending.length) { log(`nothing to merge in ${session}.`); await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch); return finishCd(flags); }
+  if (!pending.length) {
+    log(`nothing to merge in ${session}.`);
+    await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
+    landing = null; fireHook('land', { id: session, repos: [], pr: false });
+    return finishCd(flags);
+  }
   log(`${session} changed: ${pending.map((p) => p.repo).join(', ')}`);
 
   // 2. Bring origin/<base> INTO each changed worktree before gating, so the gate (and
@@ -747,6 +781,7 @@ async function cmdDone(flags: Flags): Promise<void> {
   if (!failed.length) await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
   logTimings();
   if (landed.length) log(flags.pr ? `PR opened: ${landed.join(', ')}` : `merged + pushed: ${landed.join(', ')}`);
+  if (!failed.length) { landing = null; fireHook('land', { id: session, repos: landed, pr: !!flags.pr }); }
   if (failed.length) die(`did NOT land:\n  ${failed.join('\n  ')}\n(any repos listed above as landed are already done; ${session} kept for the rest.)`);
   return finishCd(flags);
 }
@@ -1045,6 +1080,7 @@ async function cmdAbort(flags: Flags): Promise<void> {
   }
   await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`);
   log(`discarded ${session}`);
+  fireHook('abort', { id: session });
   return finishCd(flags);
 }
 

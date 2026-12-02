@@ -178,6 +178,19 @@ The agent starts in a new, unfocused Herdr tab named after the session. The prom
 
 Without a terminal, the `gw` shell function never `cd`s or launches. It creates the worktrees and prints where they are, so an agent's persistent shell isn't moved into a new worktree. When sourced, `gw.sh` also exports `GW_HOME`. That keeps `gw` working in shells that rebuild functions from a snapshot, such as Claude Code's Bash tool. (`gw doctor` checks this. If it's missing, open a new shell and restart the agent.)
 
+## Hooks: telling another tool what happened
+
+Every executable file in `~/.local/share/gw/hooks/` (or `$GW_HOOKS_DIR`) runs on each session event, as `<hook> <event>` with one JSON object on stdin:
+
+| Event | When | JSON (besides `event`, `at`, `workspace`, `root`) |
+|---|---|---|
+| `start` | a new session was created, before its agent launches | `id`, `title`, `dir`, `repos`, `agent` |
+| `land` | `gw done` landed every changed repo and removed the session | `id`, `repos`, `pr` |
+| `fail` | `gw done` stopped: a gate failed, a repo didn't land, ... | `id`, `error` |
+| `abort` | `gw abort` discarded the session | `id` |
+
+A hook gets 5 seconds and can't change what gw does: one that is missing, slow or fails is logged and ignored. The folder is per machine, not per workspace, so a tool installs its hook once (the Gipity Control agent does). Tests point `GW_HOOKS_DIR` at an empty folder.
+
 ## How launching works (the one bit of plumbing)
 
 A script can't change your shell's directory or hand the terminal to an interactive agent — only the shell can (this is why `nvm`, `zoxide`, `direnv` are shell functions). So `gw` is a tiny shell function (`gw.sh`) that calls the real logic in `src/gw.ts`; the script does every git/gh/gate operation, then writes one directive line ("cd here", or "cd here and launch the agent with this prompt") to a temp file the function reads and acts on. Your typed prompt rides base64-encoded so quotes/`$`/`!`/backticks survive untouched, and it's never `eval`'d.
