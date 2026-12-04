@@ -138,10 +138,10 @@ export const DEFAULT_AGENTS: Record<string, Required<RawAgentCfg>> = {
     // under `-a never` those writes fail silently back to the model instead of prompting.
     launcher: 'codex --ask-for-approval never --sandbox danger-full-access',
     resumeLauncher: 'codex resume --last --ask-for-approval never --sandbox danger-full-access',
-    models: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-luna', 'gpt-6.1-terra'],
-    defaultModel: 'gpt-6.1-sol',
+    models: ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-luna', 'gpt-6.1-terra'],
+    defaultModel: 'gpt-6.2-sol',
     modelFlag: '--model',
-    // Union across the served models (`codex debug models`); max exists on gpt-6/5.6,
+    // Union across the served models (`codex debug models`); max exists on every gpt-6 model,
     // ultra only on astra/sol/terra (the luna models cap at max).
     efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
     defaultEffort: null, // Codex falls back to config.toml's model_reasoning_effort

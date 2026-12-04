@@ -122,7 +122,7 @@ The `gw start` picker gives each provider its own independently ordered row:
 
 ```text
 Claude:  claude-fable-5-2 claude-opus-5-5 claude-sonnet-5-5   claude-haiku-5-5
-Codex:   gpt-6-astra      gpt-6.1-sol       gpt-6-luna        gpt-6.1-terra
+Codex:   gpt-6.2-astra    gpt-6.2-sol       gpt-6-luna        gpt-6.1-terra
 ```
 
 Left/right changes model within an agent and up/down switches agent rows. The
@@ -214,8 +214,8 @@ It keeps one worktree set per session under `<root>/.worktrees/<WT-id>/<repo>` â
     "codex": {
       "launcher": "codex --ask-for-approval never --sandbox danger-full-access",
       "resumeLauncher": "codex resume --last --ask-for-approval never --sandbox danger-full-access",
-      "models": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", "gpt-6.1-terra"],
-      "defaultModel": "gpt-6.1-sol"
+      "models": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.1-terra"],
+      "defaultModel": "gpt-6.2-sol"
     }
   },
   "namer": "claude --model claude-haiku-5-5",      // titles each session from its prompt (fallback: plain slug)
