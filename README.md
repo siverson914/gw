@@ -223,6 +223,7 @@ It keeps one worktree set per session under `<root>/.worktrees/<WT-id>/<repo>` �
   "docker": false,                                 // write .dockerignore into session dirs (linked deps stay out of build contexts)
   "herdr": false,                                  // inside Herdr, `gw start` opens each session in a new Herdr tab (as --herdr)
   "sessionGate": null,                             // optional cross-repo check (see below)
+  "gateLock": "workspace",                         // one gate at a time per "workspace" (default) or per "repo" (see below)
   "warnDirs": [],                                  // published-but-not-gw-managed dirs `ready` warns about
   "repos": [
     {
@@ -251,6 +252,7 @@ automatically. Each session saves its selection in
 
 - **`linkPaths`** are symlinked into every worktree so gates can run without re-installing deps. **They must stay gitignored** — gw will never commit *or delete* a linkPath, and warns if one is tracked (a `.env` belongs here, never in git).
 - **`sessionGate`**: `{ "repo": "server", "commands": [["npx","tsx","scripts/build-docs.ts","--check"]] }` — runs from that repo's worktree to catch cross-repo drift (e.g. a generated file) a per-repo gate would miss. Skipped when that repo itself changed (its own gate covers it).
+- **`gateLock`**: by default only one gate runs at a time in the whole workspace, so concurrent suites can't starve a shared test DB. Set `"repo"` when the repos' gates don't share such a resource: a gate then waits only for another gate of the *same* repo, so a short gate in one repo isn't queued behind a long one in another. `--no-lock` skips either lock.
 - **`gateQuick`**: an optional lighter, diff-scoped gate used under `gw done --quick`; without it, `--quick` runs the full `gate` (never *less* safe). Every gate — full or quick — is handed `GW_BASE` (the base ref) and `GW_CHANGED_FILES` (newline-separated paths changed on the branch), so a quick gate can run just the affected tests (e.g. `jest --changedSince=$GW_BASE`).
 - **`gateQuickDefault`**: set `true` to run `gateQuick` on *every* land without `--quick` (pass `--full` to force the complete gate anyway). Only safe where something downstream re-runs the full suite — e.g. a deploy that gates on tests. A repo that ships straight from a land with no later full run should leave this off so its full `gate` stays the pre-ship line.
 - **`gateWide`** / **`gateWideWhen`**: when any changed file matches a `gateWideWhen` glob (`*` within a path segment, `**` any depth), gw runs `gateWide` instead of `gate`/`gateQuick`, even under `--quick` or `gateQuickDefault`. Use it for changes a diff-scoped run can't localize: migrations, a shared package, middleware. Keep the list to the truly risky paths: the wide gate holds the workspace gate lock for its whole run. `gateWideTimeoutMs` gives it a realistic timeout (a whole suite outlasts the 25 min default); `GW_GATE_TIMEOUT_MS` still overrides every gate.

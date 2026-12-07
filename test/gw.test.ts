@@ -272,6 +272,30 @@ test('quick tier: gateQuickDefault runs gateQuick with GW_CHANGED_FILES; --full 
   assert.ok(fs.existsSync(path.join(fx.root, 'full')), '--full must force the full gate');
 });
 
+test('gateLock "repo": gates of different repos run side by side, each under its own repo lock', async () => {
+  // a's gate passes only once b's gate has run, so it fails if b's gate had to wait for it.
+  const fx = makeFixture({
+    repos: {
+      a: { gate: ['bash', '-c', '[ -d "$GW_MARK_DIR/.worktrees/gw-gate-a.lock" ] || exit 3; touch "$GW_MARK_DIR/a-in"; for i in $(seq 150); do [ -e "$GW_MARK_DIR/b-ran" ] && exit 0; sleep 0.2; done; exit 1'] },
+      b: { gate: ['bash', '-c', '[ -d "$GW_MARK_DIR/.worktrees/gw-gate-b.lock" ] || exit 3; [ -d "$GW_MARK_DIR/.worktrees/gw-gate.lock" ] && exit 4; touch "$GW_MARK_DIR/b-ran"'] },
+    },
+  });
+  const cfgPath = path.join(fx.root, 'gw.config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgPath, 'utf8')), gateLock: 'repo' }, null, 2));
+  const env = { GW_MARK_DIR: fx.root };
+  const idA = await startSession(fx), idB = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(idA, 'a'), 'one.txt'), 'x\n');
+  fs.writeFileSync(path.join(fx.wt(idB, 'b'), 'two.txt'), 'x\n');
+  const doneA = gw(fx, ['done', idA, '-m', 'feat: a'], { env });
+  for (let i = 0; i < 300 && !fs.existsSync(path.join(fx.root, 'a-in')); i++) await new Promise((r) => setTimeout(r, 100));
+  assert.ok(fs.existsSync(path.join(fx.root, 'a-in')), "a's gate should have started");
+  const rB = await gw(fx, ['done', idB, '-m', 'feat: b'], { env });
+  assert.equal(rB.code, 0, rB.stderr);
+  const rA = await doneA;
+  assert.equal(rA.code, 0, rA.stderr);
+  assert.ok(!fs.existsSync(path.join(fx.root, '.worktrees', 'gw-gate-a.lock')), 'the repo lock is let go');
+});
+
 test('globToRegExp: * stays in one segment, ** spans any depth (including none)', () => {
   assert.ok(globToRegExp('**/package.json').test('package.json'));
   assert.ok(globToRegExp('**/package.json').test('server/package.json'));
@@ -628,7 +652,8 @@ test('gw.sh: a non-TTY start never moves the caller shell, and GW_HOME is export
   const fx = makeFixture({ repos: { a: {} } });
   const gwSh = path.join(import.meta.dirname, '..', 'gw.sh');
   const script = `source "${gwSh}"; echo "HOME=$GW_HOME"; gw start --prompt t --name shell >/dev/null 2>&1; echo "RC=$?"; echo "PWD=$(pwd -P)"`;
-  const { GW_HOME: _h, ...env } = process.env;
+  // GW_BASE and GW_CHANGED_FILES leak in when this suite runs as gw's own gate (see fixture.ts gw()).
+  const { GW_HOME: _h, GW_BASE: _b, GW_CHANGED_FILES: _c, ...env } = process.env;
   const out = execFileSync('bash', ['--norc', '-c', script], {
     cwd: fx.root, encoding: 'utf8', input: '',
     env: { ...env, GW_ROOT: fx.root, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
@@ -649,7 +674,7 @@ for (const sh of ['zsh', 'bash']) {
     const dead = path.join(fx.root, '.worktrees', 'WT-009-gone');
     fs.mkdirSync(dead, { recursive: true });
     const script = `source "${gwSh}"; cd "${dead}" && rmdir "${dead}" && gw ready >/dev/null 2>&1; echo "RC=$?"; echo "PWD=$(pwd -P)"`;
-    const { GW_ROOT: _r, ...env } = process.env;
+    const { GW_ROOT: _r, GW_BASE: _b, GW_CHANGED_FILES: _c, ...env } = process.env;
     const out = execFileSync(sh, sh === 'zsh' ? ['-f', '-c', script] : ['--norc', '-c', script], {
       cwd: fx.root, encoding: 'utf8', input: '',
       env: { ...env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },

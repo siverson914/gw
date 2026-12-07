@@ -62,6 +62,7 @@ export interface RawConfig {
   herdr?: boolean;                     // inside Herdr, `gw start` opens the session in a new Herdr tab by default
                                        // (as if --herdr were passed); ignored outside Herdr. --no-herdr overrides.
   sessionGate?: SessionGate | null;
+  gateLock?: 'workspace' | 'repo';     // what one running gate holds: the whole workspace (default) or its own repo
   warnDirs?: WarnDir[];
   repos: Array<Partial<RepoCfg> & { key: string; dir: string }>;
 }
@@ -105,6 +106,7 @@ export interface Workspace {
   docker: boolean;
   herdr: boolean;
   sessionGate: SessionGate | null;
+  gateLock: 'workspace' | 'repo';
   warnDirs: WarnDir[];
   repos: Record<string, RepoCfg>;
   repoKeys: string[];
@@ -302,6 +304,7 @@ export function loadWorkspace(start = process.cwd()): Workspace {
     docker: raw.docker ?? false,
     herdr: raw.herdr ?? false,
     sessionGate: raw.sessionGate ?? null,
+    gateLock: raw.gateLock === 'repo' ? 'repo' : 'workspace',
     warnDirs: raw.warnDirs ?? [],
     repos,
     repoKeys: Object.keys(repos),

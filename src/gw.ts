@@ -36,7 +36,9 @@
  *                       are skipped. All gates run before any merge, so one red gate
  *                       lands nothing. Only one gate runs at a time per workspace (a
  *                       lock serializes concurrent `gw done`s so their suites don't
- *                       starve shared test resources); --no-lock opts out.
+ *                       starve shared test resources); --no-lock opts out, and
+ *                       "gateLock": "repo" in gw.config.json makes it one gate at a
+ *                       time per REPO instead.
  *   gw abort            discard every repo's branch work; <base> is never touched.
  *   gw status [--json]  one-glance check of EVERY repo + worktree: branch,
  *                       uncommitted/untracked, ahead/behind upstream.
@@ -697,6 +699,21 @@ async function cmdDone(flags: Flags): Promise<void> {
   // one `gw done` exercises the shared test resources (DB/Redis/sandbox) at a time;
   // concurrent suites used to starve each other into OOM-kills ("gate failed (exit
   // null)"). Landing is NOT locked — it's seconds and already concurrency-safe.
+  // With "gateLock": "repo" in gw.config.json the lock is per repo instead: a repo's
+  // gate waits only for another gate of the SAME repo, so a quick gate in one repo is
+  // not queued behind a long one in another. A session takes one repo's lock at a time
+  // (never two at once), so two sessions can't deadlock. Only for workspaces whose
+  // repos' gates don't share a test DB or other single resource.
+  const perRepo = WS.gateLock === 'repo';
+  const repoLocked = <T>(repo: string, fn: () => Promise<T>): Promise<T> => {
+    if (!perRepo || flags.noLock) return fn();
+    const asked = Date.now();
+    return withGateLock(path.join(WORKTREES_DIR, `gw-gate-${repo}.lock`), () => {
+      const waited = Date.now() - asked;
+      if (waited >= 1000) timings.push(`lock wait ${repo} ${fmtMs(waited)}`);
+      return fn();
+    }, { onWait: () => log(`[${repo}] another gw gate for this repo is running — waiting for it to finish before starting this one (use --no-lock to skip)...`) });
+  };
   if (!flags.noCheck) {
     const runGates = async () => {
       for (const p of pending) {
@@ -727,7 +744,7 @@ async function cmdDone(flags: Flags): Promise<void> {
         log(`[${p.repo}] ${label}: ${gate.join(' ')} ...`);
         const argv = toolchainArgv(gate, p.wt);
         const timeoutMs = gateTimeoutMs(wide ? REPOS[p.repo].gateWideTimeoutMs : null);
-        const g = await timed(`${label} ${p.repo}`, () => run(argv[0], argv.slice(1), { cwd: p.wt, timeoutMs, env: gateEnv, onStdout: (s) => process.stderr.write(s) }));
+        const g = await repoLocked(p.repo, () => timed(`${label} ${p.repo}`, () => run(argv[0], argv.slice(1), { cwd: p.wt, timeoutMs, env: gateEnv, onStdout: (s) => process.stderr.write(s) })));
         if (g.timedOut || g.code !== 0) logTimings();
         // A timeout SIGKILLs the process tree and surfaces as `code: null` — say so
         // explicitly instead of the cryptic "gate failed (exit null)" (which historically
@@ -747,7 +764,7 @@ async function cmdDone(flags: Flags): Promise<void> {
           for (const cmd of sg.commands) {
             log(`[${sg.repo}] session gate: ${cmd.join(' ')} ...`);
             const argv = toolchainArgv(cmd, wt);
-            const d = await run(argv[0], argv.slice(1), { cwd: wt, timeoutMs: Math.min(gateTimeoutMs(), 5 * 60_000), onStdout: (s) => process.stderr.write(s) });
+            const d = await repoLocked(sg.repo, () => run(argv[0], argv.slice(1), { cwd: wt, timeoutMs: Math.min(gateTimeoutMs(), 5 * 60_000), onStdout: (s) => process.stderr.write(s) }));
             if (d.timedOut) die(`session gate TIMED OUT after ${fmtMs(Math.min(gateTimeoutMs(), 5 * 60_000))} and was killed (${cmd.join(' ')}). Re-run gw done. Nothing was merged.`);
             if (d.code !== 0) die(`session gate failed (${cmd.join(' ')}). Fix, commit any regenerated files, then re-run gw done. Nothing was merged.`);
           }
@@ -755,7 +772,7 @@ async function cmdDone(flags: Flags): Promise<void> {
         }
       }
     };
-    if (flags.noLock) await runGates();
+    if (flags.noLock || perRepo) await runGates();
     else {
       const asked = Date.now();
       await withGateLock(path.join(WORKTREES_DIR, 'gw-gate.lock'), () => {
@@ -1800,7 +1817,8 @@ const HELP = `gw — Grove Workspace
                                               inside Herdr; --no-herdr launches here)
   gw done [--pr] [--no-check] [--no-lock]     merge origin/<base> in, gate, then
           [--no-sync] [--quick|--full]        squash-merge each changed repo
-          [-m msg]                            (one gate at a time per workspace;
+          [-m msg]                            (one gate at a time per workspace, or
+                                              per repo with "gateLock": "repo";
                                               --no-lock runs concurrently anyway;
                                               --no-sync skips the pre-gate merge;
                                               --quick runs each repo's lighter,
