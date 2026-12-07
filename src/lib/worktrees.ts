@@ -274,7 +274,17 @@ function pidAlive(pid: number): boolean {
  *  the holder's pid is dead OR its heartbeat went stale (`staleMs`) — i.e. it
  *  crashed / was OOM-killed / SIGKILLed without releasing. `onWait` fires once, the
  *  first time we have to queue behind another gate, so a blocked run doesn't look
- *  hung. The wait is otherwise unbounded up to `maxWaitMs`. */
+ *  hung. The wait is otherwise unbounded up to `maxWaitMs`.
+ *
+ *  Two rules keep one gate at a time even around a steal:
+ *   - Stealing is serialized. A waiter that judges the lock dead takes a short
+ *     second mutex (`<lock>.steal`), looks AGAIN, and only then removes the lock.
+ *     Without it two waiters could both judge the old lock dead, the first remove it
+ *     and take a fresh one, and the second then remove that fresh lock too.
+ *   - A holder removes (and heartbeats) only a lock that is still its own: each
+ *     acquire writes a unique `owner` token. A holder whose lock was stolen (the
+ *     machine slept past `staleMs`, say) must not delete the next holder's lock when
+ *     it finishes. */
 export async function withGateLock<T>(
   lockDir: string,
   fn: () => T | Promise<T>,
@@ -292,7 +302,7 @@ export async function withGateLock<T>(
       try { pid = parseInt(fs.readFileSync(path.join(lockDir, 'pid'), 'utf-8'), 10) || 0; } catch { /* not written yet */ }
       try { age = Date.now() - fs.statSync(lockDir).mtimeMs; } catch { continue; /* vanished — retry */ }
       if ((pid && !pidAlive(pid)) || age > staleMs) {
-        try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch { /* race with another waiter */ }
+        stealDeadGateLock(lockDir, staleMs);
         continue;
       }
       if (!warned) { opts.onWait?.(); warned = true; }
@@ -300,11 +310,35 @@ export async function withGateLock<T>(
       await sleep(250);
     }
   }
+  const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  try { fs.writeFileSync(path.join(lockDir, 'owner'), owner); } catch { /* best-effort */ }
   try { fs.writeFileSync(path.join(lockDir, 'pid'), String(process.pid)); } catch { /* best-effort */ }
-  const beat = setInterval(() => { try { const t = new Date(); fs.utimesSync(lockDir, t, t); } catch { /* gone */ } }, 30_000);
+  const mine = (): boolean => { try { return fs.readFileSync(path.join(lockDir, 'owner'), 'utf-8') === owner; } catch { return false; } };
+  const beat = setInterval(() => { try { if (mine()) { const t = new Date(); fs.utimesSync(lockDir, t, t); } } catch { /* gone */ } }, 30_000);
   beat.unref?.();
   try { return await fn(); }
-  finally { clearInterval(beat); try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch { /* already gone */ } }
+  finally { clearInterval(beat); if (mine()) { try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch { /* already gone */ } } }
+}
+
+/** Remove a gate lock judged dead, one stealer at a time: under `<lock>.steal`
+ *  (atomic mkdir), look again and remove the lock only if it is STILL dead. A steal
+ *  mutex left by a stealer that died mid-steal (a few file calls) is cleared after
+ *  10 s. Returns whether the lock was removed; the caller retries its acquire either way. */
+function stealDeadGateLock(lockDir: string, staleMs: number): boolean {
+  const steal = lockDir + '.steal';
+  try { fs.mkdirSync(steal); }
+  catch {
+    try { if (Date.now() - fs.statSync(steal).mtimeMs > 10_000) fs.rmSync(steal, { recursive: true, force: true }); } catch { /* gone */ }
+    return false;                                   // another waiter is stealing: let it finish
+  }
+  try {
+    let pid = 0, age = Infinity;
+    try { pid = parseInt(fs.readFileSync(path.join(lockDir, 'pid'), 'utf-8'), 10) || 0; } catch { /* not written yet */ }
+    try { age = Date.now() - fs.statSync(lockDir).mtimeMs; } catch { return false; /* already gone */ }
+    if (!((pid && !pidAlive(pid)) || age > staleMs)) return false;   // someone took a fresh lock meanwhile
+    fs.rmSync(lockDir, { recursive: true, force: true });
+    return true;
+  } finally { try { fs.rmSync(steal, { recursive: true, force: true }); } catch { /* gone */ } }
 }
 
 // ── ephemeral land worktrees ─────────────────────────────────────────────────

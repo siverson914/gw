@@ -727,7 +727,10 @@ async function cmdDone(flags: Flags): Promise<void> {
         // so a diff-scoped gate can run only the affected tests. Harmless to a gate that
         // ignores them. `origin/<base>...HEAD` is the branch's own changes (origin/<base>
         // was already merged into the worktree above, so this is the net diff to land).
-        const changedFiles = (await gitOut(p.wt, ['diff', '--name-only', `origin/${base}...HEAD`])).split('\n').filter(Boolean);
+        // --no-renames: a moved file is listed under BOTH paths. With rename detection git
+        // names only the new one, so a file moved out of a path a gate cares about (into
+        // docs/, say) would hide that the old path changed.
+        const changedFiles = (await gitOut(p.wt, ['diff', '--name-only', '--no-renames', `origin/${base}...HEAD`])).split('\n').filter(Boolean);
         // A change to something many tests depend on (migrations, a shared package,
         // middleware, package.json) gets the repo's wide gate (e.g. the whole suite),
         // even under --quick: a diff-scoped run would miss the tests it breaks.
@@ -739,7 +742,10 @@ async function cmdDone(flags: Flags): Promise<void> {
         if (!gate) continue;
         if (wide) log(`[${p.repo}] ${wideHits.length} changed file(s) need the wide gate (gateWideWhen), e.g. ${wideHits.slice(0, 3).join(', ')}`);
         if (useQuick && !scoped) log(`[${p.repo}] no gateQuick configured, running the full gate.`);
-        const gateEnv = { GW_BASE: `origin/${base}`, GW_CHANGED_FILES: changedFiles.join('\n') };
+        // GW_GATE_QUICK=1 tells every gate of this `done` that --quick was asked for, so a
+        // repo WITHOUT a gateQuick (its full gate runs) can tell that ANOTHER repo's gate
+        // in the same session is the light one, and not count on tests that one skipped.
+        const gateEnv = { GW_BASE: `origin/${base}`, GW_CHANGED_FILES: changedFiles.join('\n'), GW_GATE_QUICK: flags.quick && !flags.full ? '1' : '' };
         const label = wide ? 'wide gate' : scoped ? 'quick gate' : 'gate';
         log(`[${p.repo}] ${label}: ${gate.join(' ')} ...`);
         const argv = toolchainArgv(gate, p.wt);

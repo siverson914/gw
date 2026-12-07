@@ -17,7 +17,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { makeFixture, gw, git, sh, startSession, cleanupFixtures, writeConfig } from './fixture.js';
-import { parseId, slugify, toolchainArgv, findOnPath, globToRegExp, matchingFiles } from '../src/lib/worktrees.js';
+import { parseId, slugify, toolchainArgv, findOnPath, globToRegExp, matchingFiles, withGateLock } from '../src/lib/worktrees.js';
 
 after(cleanupFixtures);
 
@@ -294,6 +294,77 @@ test('gateLock "repo": gates of different repos run side by side, each under its
   const rA = await doneA;
   assert.equal(rA.code, 0, rA.stderr);
   assert.ok(!fs.existsSync(path.join(fx.root, '.worktrees', 'gw-gate-a.lock')), 'the repo lock is let go');
+});
+
+test('gateLock "repo": two gates of the SAME repo never overlap', async () => {
+  const fx = makeFixture({
+    repos: { a: { gate: ['bash', '-c', '[ -e "$GW_MARK_DIR/in" ] && touch "$GW_MARK_DIR/overlap"; touch "$GW_MARK_DIR/in"; echo x >> "$GW_MARK_DIR/runs"; sleep 1.5; rm "$GW_MARK_DIR/in"'] } },
+  });
+  const cfgPath = path.join(fx.root, 'gw.config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgPath, 'utf8')), gateLock: 'repo' }, null, 2));
+  const env = { GW_MARK_DIR: fx.root };
+  const id1 = await startSession(fx), id2 = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id1, 'a'), 'one.txt'), 'x\n');
+  fs.writeFileSync(path.join(fx.wt(id2, 'a'), 'two.txt'), 'x\n');
+  const [r1, r2] = await Promise.all([gw(fx, ['done', id1, '-m', 'feat: one'], { env }), gw(fx, ['done', id2, '-m', 'feat: two'], { env })]);
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.equal(r2.code, 0, r2.stderr);
+  assert.equal(fs.readFileSync(path.join(fx.root, 'runs'), 'utf8').trim().split('\n').length, 2, 'both gates ran');
+  assert.ok(!fs.existsSync(path.join(fx.root, 'overlap')), 'the second gate must wait for the first');
+});
+
+test('gate lock: a dead lock is stolen by ONE waiter at a time, and a holder never removes a lock that is no longer its own', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-lock-'));
+  const lock = path.join(dir, 'gw-gate.lock');
+  try {
+    // A dead holder's lock (a pid that does not exist), with ten waiters at once.
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, 'pid'), '2147483646');
+    let inside = 0, most = 0, ran = 0;
+    await Promise.all(Array.from({ length: 10 }, () => withGateLock(lock, async () => {
+      inside++; most = Math.max(most, inside); ran++;
+      await new Promise((r) => setTimeout(r, 20));
+      inside--;
+    })));
+    assert.equal(ran, 10);
+    assert.equal(most, 1, 'never two holders, even while stealing a dead lock');
+    assert.ok(!fs.existsSync(lock) && !fs.existsSync(lock + '.steal'), 'everything is let go');
+
+    // A holder whose heartbeat went stale is stolen from; when it finishes it must leave the new holder's lock.
+    let release!: () => void;
+    const slow = withGateLock(lock, () => new Promise<void>((r) => { release = r; }), { staleMs: 60_000 });
+    for (let i = 0; i < 100 && !fs.existsSync(path.join(lock, 'owner')); i++) await new Promise((r) => setTimeout(r, 10));
+    const old = new Date(Date.now() - 120_000);
+    fs.utimesSync(lock, old, old);                                    // as if the machine slept
+    let secondIn = false, stillThere = false;
+    const second = withGateLock(lock, async () => {
+      secondIn = true;
+      release();                                                      // the first holder finishes now...
+      await slow;
+      await new Promise((r) => setTimeout(r, 50));
+      stillThere = fs.existsSync(path.join(lock, 'owner'));           // ...and must not have removed this lock
+    }, { staleMs: 60_000 });
+    await second;
+    assert.ok(secondIn && stillThere, 'the stolen-from holder left the new holder\'s lock alone');
+    assert.ok(!fs.existsSync(lock), 'and the new holder let its own go');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('gates are told the changed files with both paths of a moved file, and whether --quick was asked for', async () => {
+  const fx = makeFixture({ repos: { a: { gate: ['bash', '-c', 'printf "%s\\n" "$GW_CHANGED_FILES" > "$GW_MARK_DIR/files"; printf "%s" "$GW_GATE_QUICK" > "$GW_MARK_DIR/quick"'] } } });
+  const env = { GW_MARK_DIR: fx.root };
+  const id0 = await startSession(fx);
+  fs.mkdirSync(path.join(fx.wt(id0, 'a'), 'src'));
+  fs.writeFileSync(path.join(fx.wt(id0, 'a'), 'src', 'code.c'), 'int a_long_enough_file_for_git_to_call_it_a_rename;\nint b;\nint c;\n');
+  assert.equal((await gw(fx, ['done', id0, '-m', 'feat: code'], { env })).code, 0);
+  assert.equal(fs.readFileSync(path.join(fx.root, 'quick'), 'utf8'), '');
+  const id = await startSession(fx);
+  fs.mkdirSync(path.join(fx.wt(id, 'a'), 'docs'));
+  fs.renameSync(path.join(fx.wt(id, 'a'), 'src', 'code.c'), path.join(fx.wt(id, 'a'), 'docs', 'code.md'));
+  const r = await gw(fx, ['done', id, '--quick', '-m', 'chore: move'], { env });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(fx.root, 'files'), 'utf8').trim().split('\n').sort(), ['docs/code.md', 'src/code.c']);
+  assert.equal(fs.readFileSync(path.join(fx.root, 'quick'), 'utf8'), '1');
 });
 
 test('globToRegExp: * stays in one segment, ** spans any depth (including none)', () => {
