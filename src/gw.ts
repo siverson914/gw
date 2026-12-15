@@ -623,15 +623,30 @@ async function cmdDone(flags: Flags): Promise<void> {
 
   // 1. For THIS session's repos: stage + commit pending edits, keep the ones ahead
   // of origin/<base> — those are what we'll land.
+  // Every step here must be KNOWN to have worked: a repo that isn't pending counts as
+  // "nothing to land", and its worktree is then force-removed. A failed `git add` or
+  // `git commit` (a held index.lock, a hook, no identity) once read as an empty session
+  // and deleted the uncommitted edits. So anything unclear stops and keeps the session.
   const pending: Pending[] = [];
+  const keep = (repo: RepoKey, wt: string, why: string): never =>
+    die(`[${repo}] ${why}\nNothing was merged and ${session} is kept, with its files as they were: ${wt}\nFix that, then re-run gw done.`);
+  const mustGit = async (repo: RepoKey, wt: string, args: string[]): Promise<string> => {
+    const g = await git(wt, args);
+    if (g.code !== 0) keep(repo, wt, `git ${args[0]} failed (${g.timedOut ? 'timed out' : `exit ${g.code}`}): ${(g.stderr || g.stdout).trim() || 'no output'}`);
+    return g.stdout.trim();
+  };
   for (const repo of REPO_KEYS) {
     const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
-    if (!fs.existsSync(path.join(wt, '.git'))) continue;
+    const st = fs.lstatSync(wt, { throwIfNoEntry: false });
+    if (!st) continue;
     if (!(await isSessionWorktree(wt, REPOS[repo].dir, branch))) {
+      // A symlink is safe to skip (removal drops the link, never its target). A real
+      // directory is not: teardown would delete whatever is in it.
+      if (!st.isSymbolicLink()) keep(repo, wt, `not a worktree on '${branch}' (another branch checked out, or git could not read it), so its work can't be landed or safely removed.`);
       log(`[${repo}] skipped: ${wt} is not an isolated '${branch}' worktree — refusing to stage/commit there.`);
       continue;
     }
-    await git(wt, ['add', '-A']);
+    await mustGit(repo, wt, ['add', '-A']);
     // A worktree-linked dep/env path must NEVER appear in a commit — neither added
     // NOR deleted. Reset the index entry back to HEAD: for a path that is tracked in
     // the base this restores it (commit records no change — this covers the staged
@@ -640,12 +655,12 @@ async function cmdDone(flags: Flags): Promise<void> {
     // deletion we're guarding against. Self-healing + loud, since a tracked linkPath
     // is a repo-hygiene bug the user should fix.
     for (const { rel, trackedInHead } of await stagedLinkPaths(wt, repo)) {
-      await git(wt, ['reset', '-q', 'HEAD', '--', rel]);
+      await mustGit(repo, wt, ['reset', '-q', 'HEAD', '--', rel]);
       if (trackedInHead) log(`[${repo}] linked path '${rel}' is TRACKED in ${repo} — staged change dropped (NOT committed or deleted). Fix: add it to ${repo}/.gitignore and \`git rm --cached ${rel}\` in a deliberate commit so gw can symlink it cleanly.`);
       else log(`[${repo}] linked path '${rel}' was staged — unstaged (linked deps/env never land).`);
     }
-    if ((await git(wt, ['diff', '--cached', '--quiet'])).code !== 0) await git(wt, ['commit', '-m', `wip: ${session}`]);
-    if (parseInt(await gitOut(wt, ['rev-list', '--count', `origin/${REPOS[repo].base}..HEAD`]) || '0', 10) > 0) {
+    if ((await git(wt, ['diff', '--cached', '--quiet'])).code !== 0) await mustGit(repo, wt, ['commit', '-m', `wip: ${session}`]);
+    if (parseInt(await mustGit(repo, wt, ['rev-list', '--count', `origin/${REPOS[repo].base}..HEAD`]), 10) > 0) {
       pending.push({ repo, wt, branch, name: session });
     }
   }

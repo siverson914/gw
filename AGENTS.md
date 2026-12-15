@@ -54,6 +54,7 @@ npm run gw -- <sub>    # run the CLI without the shell function (set GW_ROOT to 
 These exist because each was violated once:
 - **All gates run before any merge.** One red gate lands nothing.
 - **Landing happens in a throwaway worktree off `origin/<base>`.** A dirty canonical checkout never blocks a land, and a failed land strands nothing. `done` is idempotent: re-running finishes what's left.
+- **`done` removes a worktree only when it knows there is nothing in it to lose.** A failed `git add`, `git commit` or branch check stops and keeps the session; it must never read as "nothing to merge" (that deleted uncommitted edits once).
 - **gw only stages, commits, or removes inside a real `gw/<id>` linked worktree** (`assertIsolatedSession`). It never works through a symlink into a canonical checkout.
 - **`linkPaths` are never committed or deleted.** A tracked one would otherwise land as a deletion (the `.env` wipe).
 - **`abort --in-agent` refuses to discard unlanded work without `--yes`.** Agents must ask the user first.

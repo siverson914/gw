@@ -162,6 +162,45 @@ test('done with no changes reports nothing to merge and removes the session', as
   assert.ok(!fs.existsSync(fx.sessionDir(id)), 'session dir should be gone');
 });
 
+test('done keeps the session and its edits when git add, commit or the branch check fails', async () => {
+  const fx = makeFixture();
+  const id = await startSession(fx);
+  const wt = fx.wt(id, 'a');
+  const file = path.join(wt, 'work.txt');
+  fs.writeFileSync(file, 'precious\n');
+  const kept = async (why: RegExp) => {
+    const r = await gw(fx, ['done', id, '-m', 'feat: work']);
+    assert.notEqual(r.code, 0, 'must not report success');
+    assert.match(r.stderr, why);
+    assert.doesNotMatch(r.stderr, /nothing to merge/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'precious\n', 'the edits must survive');
+  };
+
+  // add fails: another git process holds the index.
+  const lock = git(wt, ['rev-parse', '--path-format=absolute', '--git-path', 'index.lock']);
+  fs.writeFileSync(lock, '');
+  await kept(/\[a\] git add failed[\s\S]*index\.lock/);
+  fs.rmSync(lock);
+
+  // commit fails: a hook refuses.
+  const hook = git(wt, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-commit']);
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\necho no thanks >&2\nexit 1\n', { mode: 0o755 });
+  await kept(/\[a\] git commit failed[\s\S]*no thanks/);
+  fs.rmSync(hook);
+
+  // Another branch is checked out: the work is real, but not on gw/<id>.
+  git(wt, ['checkout', '-q', '-b', 'elsewhere']);
+  await kept(/\[a\] not a worktree on 'gw\//);
+  git(wt, ['checkout', '-q', `gw/${id}`]);
+
+  // Once nothing is in the way, the same command lands it.
+  const r = await gw(fx, ['done', id, '-m', 'feat: work']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /merged \+ pushed: a/);
+  assert.match(git(fx.origin('a'), ['ls-tree', '-r', '--name-only', 'main']), /work\.txt/);
+});
+
 test('done lands a change: squash on origin/main with -m message, other repo untouched, canonical fast-forwarded', async () => {
   const fx = makeFixture();
   const id = await startSession(fx);
