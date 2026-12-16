@@ -85,6 +85,28 @@ export function makeFixture(opts: { repos?: Record<string, RepoOverrides> } = {}
   };
 }
 
+/** A second machine holding the same project: its own workspace root with
+ *  fresh clones of the same origins (and so its own .gw-seq). */
+export function cloneWorkspace(fx: Fixture): Fixture {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-fx2-'));
+  roots.push(root);
+  for (const key of fx.repoKeys) {
+    const co = path.join(root, key);
+    sh('git', ['clone', '-q', fx.origin(key), co]);
+    git(co, ['config', 'user.email', 'gw-test@example.com']);
+    git(co, ['config', 'user.name', 'gw test']);
+  }
+  fs.copyFileSync(path.join(fx.root, 'gw.config.json'), path.join(root, 'gw.config.json'));
+  return {
+    root,
+    repoKeys: fx.repoKeys,
+    origin: fx.origin,
+    co: (r) => path.join(root, r),
+    wt: (s, r) => path.join(root, '.worktrees', s, r),
+    sessionDir: (s) => path.join(root, '.worktrees', s),
+  };
+}
+
 export function writeConfig(root: string, repos: Record<string, RepoOverrides>): void {
   const cfg = {
     base: 'main',

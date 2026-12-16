@@ -12,6 +12,7 @@
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as os from 'node:os';
 import type { Workspace } from '../config.js';
 import { DEFAULT_NAMER } from '../config.js';
 
@@ -197,10 +198,13 @@ export async function smartSlug(prompt: string, opts: { timeoutMs?: number; exec
 
 const ID_PREFIX = 'WT';   // current prefix for NEW ids ("work tree")
 const ID_WIDTH = 3;       // zero-pad new ids to 3 (grows to 4+ naturally past 999)
-// One shared, durable counter at the workspace root (not inside .worktrees/, so
-// per-session cleanup never resets it; the root is not a git repo, so it's never
-// committed). Locked so concurrent `gw start`s never collide on a number.
+// The number is claimed on the git remote, so every machine that holds the
+// workspace shares one counter (each used to keep its own and hand out the same
+// WT-071). <root>/.gw-seq stays as this machine's floor and as the fallback: it
+// sits at the workspace root (not inside .worktrees/, so per-session cleanup
+// never resets it; the root is not a git repo, so it's never committed).
 function seqFile(): string { return path.join(ws.root, '.gw-seq'); }
+export const ID_REF_PREFIX = 'refs/gw/ids/';
 
 // Accept BOTH the current `WT-` and the legacy `WS-` prefix so sessions created before
 // the rename stay resolvable/landable; preserve whichever prefix actually matched (do
@@ -210,20 +214,92 @@ export function parseId(name: string): string | null {
   return m ? `${m[1]}-${m[2]}` : null;
 }
 
-/** Allocate the next `WT-NNN` id, appending `-<slug>` when a slug is given. The
- *  read-increment-write is wrapped in a lock so it's safe under concurrency. */
-export async function allocateId(slug?: string): Promise<string> {
+/** How a session's number was got: `origin` claimed on the remote (unique
+ *  across machines), `offline` the remote could not be reached, so the id
+ *  carries this machine's name and can never clash. */
+export interface IdClaim { id: string; n: number; via: 'origin' | 'offline'; reason?: string; tries?: number; }
+
+/** This machine's short name for an offline id: the hostname's first label, slugified. */
+export function machineTag(host = os.hostname()): string {
+  return slugify(host.split('.')[0], 16) || 'host';
+}
+
+// Git on the remote must never wait on a password prompt or a dead network.
+const REMOTE_MS = 20_000;
+function remoteGit(cwd: string, args: string[]): Promise<RunResult> {
+  return run('git', ['-C', cwd, ...args], { timeoutMs: REMOTE_MS, env: { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes -o ConnectTimeout=10' } });
+}
+
+/** The numbers already claimed on the remote; null when it can't be read. */
+async function remoteIds(repoDir: string): Promise<{ max: number; taken: Set<number> } | null> {
+  const r = await remoteGit(repoDir, ['ls-remote', 'origin', `${ID_REF_PREFIX}*`]);
+  if (r.code !== 0) return null;
+  const taken = new Set<number>();
+  for (const line of r.stdout.split('\n')) {
+    const ref = line.trim().split(/\s+/)[1];
+    if (ref?.startsWith(ID_REF_PREFIX)) { const n = parseInt(ref.slice(ID_REF_PREFIX.length), 10); if (n > 0) taken.add(n); }
+  }
+  return { max: Math.max(0, ...taken), taken };
+}
+
+/** Allocate the next `WT-NNN` id, appending `-<slug>` when a slug is given.
+ *  The number N is claimed by creating refs/gw/ids/<N> on origin of the
+ *  workspace's first repo with a create-only push, which fails if another
+ *  machine got there first; then the next free number is tried. N starts at
+ *  max(local .gw-seq, highest claimed on origin) + 1. With no reachable origin
+ *  the id is WT-NNN-<machine>, from the local counter. A local lock keeps two
+ *  starts on one machine from racing on .gw-seq. */
+export async function claimId(slug?: string): Promise<IdClaim> {
   const file = seqFile();
-  return withLock(file + '.lock', () => {
-    let n = 0;
-    try { n = parseInt(fs.readFileSync(file, 'utf-8').trim(), 10) || 0; } catch { /* first run */ }
-    n += 1;
-    fs.writeFileSync(file, String(n) + '\n');
-    const id = `${ID_PREFIX}-${String(n).padStart(ID_WIDTH, '0')}`;
-    const s = slug ? slugify(slug) : '';
-    return s ? `${id}-${s}` : id;
+  return withLock(file + '.lock', async () => {
+    let local = 0;
+    try { local = parseInt(fs.readFileSync(file, 'utf-8').trim(), 10) || 0; } catch { /* first run */ }
+    const repo = ws.repos[ws.repoKeys[0]];
+    const fmt = (n: number, tag = '') => {
+      const id = `${ID_PREFIX}-${String(n).padStart(ID_WIDTH, '0')}${tag ? `-${tag}` : ''}`;
+      const s = slug ? slugify(slug) : '';
+      return s ? `${id}-${s}` : id;
+    };
+    const offline = (reason: string): IdClaim => {
+      const n = local + 1;
+      fs.writeFileSync(file, String(n) + '\n');
+      return { id: fmt(n, machineTag()), n, via: 'offline', reason };
+    };
+    if (!repo) return offline('no repo');
+    let seen = await remoteIds(repo.dir);
+    if (!seen) return offline('origin could not be reached');
+    // Each claim is its own commit (the base's tree, on top of the base): two
+    // machines pushing the same commit to the same ref would both "succeed",
+    // as git calls the second push up to date. It is tiny: only the commit
+    // object travels. The parent must be here, so it is the base as last fetched.
+    const parent = (await gitOut(repo.dir, ['rev-parse', '--verify', '-q', `origin/${repo.base}`])) || (await gitOut(repo.dir, ['rev-parse', '--verify', '-q', 'HEAD']));
+    if (!parent) return offline(`origin has no ${repo.base} yet`);
+    const who = { GIT_AUTHOR_NAME: 'gw', GIT_AUTHOR_EMAIL: 'gw@localhost', GIT_COMMITTER_NAME: 'gw', GIT_COMMITTER_EMAIL: 'gw@localhost' };
+    const claimCommit = async (n: number) => (await run('git', ['-C', repo.dir, 'commit-tree', `${parent}^{tree}`, '-p', parent, '-m',
+      `gw: WT-${String(n).padStart(ID_WIDTH, '0')} claimed by ${os.hostname()} (pid ${process.pid}, ${new Date().toISOString()}, ${Math.random().toString(36).slice(2, 10)})`], { env: who })).stdout.trim();
+    let n = Math.max(local, seen.max) + 1;
+    for (let tries = 1; tries <= 25; tries++) {
+      while (seen.taken.has(n)) n++;
+      const ref = `${ID_REF_PREFIX}${n}`;
+      // --force-with-lease=<ref>: (an empty expected value) makes the push
+      // create-only: it is rejected if the ref already exists on origin.
+      const sha = await claimCommit(n);
+      if (!sha) return offline('could not make the claim commit');
+      const r = await remoteGit(repo.dir, ['push', '--quiet', '--no-verify', `--force-with-lease=${ref}:`, 'origin', `${sha}:${ref}`]);
+      if (r.code === 0) {
+        fs.writeFileSync(file, String(Math.max(local, n)) + '\n');
+        return { id: fmt(n), n, via: 'origin', tries };
+      }
+      const again = await remoteIds(repo.dir);
+      if (!again) return offline(`origin went away while claiming ${n}: ${r.stderr.trim().split('\n').pop() ?? ''}`);
+      if (!again.taken.has(n)) return offline(`origin refused ${ref}: ${r.stderr.trim().split('\n').pop() ?? ''}`);
+      seen = again;
+      n = Math.max(n, seen.max) + 1;
+    }
+    return offline('no free number after 25 tries');
   });
 }
+
 
 // ── locks (atomic mkdir; pid + mtime for stale-steal) ────────────────────────
 
@@ -538,7 +614,12 @@ export async function ensureSession(worktreesRoot: string, sessionId: string, br
         else fs.rmSync(wt, { recursive: true, force: true });
       }
       await git(cfg.dir, ['worktree', 'prune']);
-      if (!(await fetchBase(cfg.dir, cfg.base))) throw new Error(`fetch origin ${cfg.base} failed in ${repo}`);
+      // Offline, a session still starts from the last origin/<base> this
+      // checkout fetched; `gw done` merges the real one in before it lands.
+      if (!(await fetchBase(cfg.dir, cfg.base))) {
+        if ((await git(cfg.dir, ['rev-parse', '--verify', '-q', `origin/${cfg.base}`])).code !== 0) throw new Error(`fetch origin ${cfg.base} failed in ${repo}`);
+        process.stderr.write(`gw: fetch origin ${cfg.base} failed in ${repo}; starting from the origin/${cfg.base} last fetched\n`);
+      }
       const add = await git(cfg.dir, ['worktree', 'add', '-B', branch, wt, `origin/${cfg.base}`]);
       if (add.code !== 0) throw new Error(`worktree add failed in ${repo}: ${add.stderr.trim().slice(0, 200)}`);
       if (!(await isSessionWorktree(wt, cfg.dir, branch))) {

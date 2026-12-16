@@ -16,8 +16,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { makeFixture, gw, git, sh, startSession, cleanupFixtures, writeConfig, GW_TS } from './fixture.js';
-import { parseId, slugify, toolchainArgv, findOnPath, globToRegExp, matchingFiles } from '../src/lib/worktrees.js';
+import { makeFixture, cloneWorkspace, gw, git, sh, startSession, cleanupFixtures, writeConfig, GW_TS } from './fixture.js';
+import { parseId, slugify, machineTag, toolchainArgv, findOnPath, globToRegExp, matchingFiles } from '../src/lib/worktrees.js';
 import { conflicts, covers } from '../src/lib/turns.js';
 
 after(cleanupFixtures);
@@ -1003,7 +1003,7 @@ test('setup installs the write guard into .claude/settings.json once, keeping ot
 
 // ── hooks ────────────────────────────────────────────────────────────────────
 
-test('hooks: start, land, fail and abort each run every executable hook with the event as JSON', async () => {
+test('hooks: start, land, fail and abort (and every other event) run every executable hook with the event as JSON', async () => {
   const fx = makeFixture({ repos: { a: {}, b: { gate: ['bash', '-c', 'test ! -f fail-me'] } } });
   const dir = path.join(fx.root, 'hooks');
   fs.mkdirSync(dir);
@@ -1012,10 +1012,12 @@ test('hooks: start, land, fail and abort each run every executable hook with the
   fs.writeFileSync(path.join(dir, 'broken'), '#!/bin/sh\nexit 3\n', { mode: 0o755 });
   fs.writeFileSync(path.join(dir, 'README'), 'not executable, skipped\n');
   const env = { GW_HOOKS_DIR: dir };
-  const events = () => fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => {
+  const all = () => fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => {
     const i = l.indexOf(' ');
     return { arg: l.slice(0, i), ...JSON.parse(l.slice(i + 1)) };
   });
+  // The session's lifecycle; gate and turn events come in between (checked below).
+  const events = () => all().filter((x) => !['gate', 'turn'].includes(x.event));
 
   const s = await gw(fx, ['start', '--prompt', 'add retry', '--name', 'retry', '--json'], { env });
   assert.strictEqual(s.code, 0, s.stderr);
@@ -1049,6 +1051,151 @@ test('hooks: start, land, fail and abort each run every executable hook with the
   assert.strictEqual(a.code, 0, a.stderr);
   e = events();
   assert.deepStrictEqual(e.slice(3).map((x) => [x.event, x.id]), [['start', id2], ['abort', id2]]);
+  // Gates and their turns reach the hooks too, each with its arg and the event record.
+  const gates = all().filter((x) => x.event === 'gate');
+  assert.deepStrictEqual(gates.map((x) => [x.arg, x.repo, x.ok]), [['gate', 'b', false], ['gate', 'b', true]]);
+  assert.ok(gates.every((x) => x.session === id && x.details.repo === 'b' && typeof x.uid === 'string' && x.root === fx.root));
+  assert.deepStrictEqual([...new Set(all().filter((x) => x.event === 'turn').map((x) => x.action))].sort(), ['held', 'released']);
+});
+
+test('ids: one counter per project on origin; concurrent starts on two machines never share a number', async () => {
+  const fx = makeFixture();
+  const other = cloneWorkspace(fx); // a second machine: its own root and .gw-seq
+  const start = (w: typeof fx, name: string) => gw(w, ['start', '--prompt', name, '--name', name, '--json']);
+  const first = await start(fx, 'one');
+  assert.equal(first.code, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout).id, 'WT-001-one');
+  // The other machine has never started a session, yet goes on from origin's count.
+  const next = await start(other, 'two');
+  assert.equal(JSON.parse(next.stdout).id, 'WT-002-two');
+  const runs = await Promise.all([1, 2, 3, 4].flatMap((i) => [start(fx, `a${i}`), start(other, `b${i}`)]));
+  for (const r of runs) assert.equal(r.code, 0, r.stderr);
+  const nums = runs.map((r) => Number(parseId(JSON.parse(r.stdout).id)!.slice(3))).sort((x, y) => x - y);
+  assert.deepEqual(nums, [3, 4, 5, 6, 7, 8, 9, 10], 'eight starts, eight different numbers');
+  const refs = sh('git', ['ls-remote', fx.origin(fx.repoKeys[0]), 'refs/gw/ids/*']).trim().split('\n').map((l) => Number(l.split('refs/gw/ids/')[1])).sort((x, y) => x - y);
+  assert.deepEqual(refs, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'each number is a ref on origin');
+  // A machine whose own counter is ahead starts from it; the other follows origin.
+  fs.writeFileSync(path.join(other.root, '.gw-seq'), '20\n');
+  assert.equal(JSON.parse((await start(other, 'ahead')).stdout).id, 'WT-021-ahead');
+  assert.equal(JSON.parse((await start(fx, 'behind')).stdout).id, 'WT-022-behind');
+  const ev = fs.readFileSync(path.join(fx.root, '.gw', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1);
+  assert.equal(ev.details.claimed, 'origin');
+  assert.equal(ev.details.number, 22);
+});
+
+test('ids: with origin out of reach, the id carries the machine name and the fallback is logged', async () => {
+  const fx = makeFixture();
+  const other = cloneWorkspace(fx);
+  git(other.co(other.repoKeys[0]), ['remote', 'set-url', 'origin', path.join(other.root, 'no-such-origin.git')]);
+  assert.equal(JSON.parse((await gw(fx, ['start', '--prompt', 'x', '--name', 'x', '--json'])).stdout).id, 'WT-001-x');
+  const r = await gw(other, ['start', '--prompt', 'off', '--name', 'off', '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  const id = JSON.parse(r.stdout).id;
+  assert.equal(id, `WT-001-${machineTag()}-off`, 'the local number, named for this machine');
+  assert.equal(parseId(id), 'WT-001');
+  assert.match(r.stderr, /origin could not be reached: this session is WT-001-/);
+  assert.ok(fs.existsSync(other.wt(id, 'a')), 'the session was still made');
+  const ev = JSON.parse(fs.readFileSync(path.join(other.root, '.gw', 'events.jsonl'), 'utf8').trim().split('\n').at(-1)!);
+  assert.equal(ev.details.claimed, 'offline');
+  assert.match(ev.details.claim_note, /could not be reached/);
+  assert.equal(machineTag('Duck-Linux.local'), 'duck-linux');
+});
+
+test('events: every start, gate, turn, land, fail and abort is one line in <root>/.gw/events.jsonl; the squash names its session', async () => {
+  const fx = makeFixture({ repos: { a: {}, b: { gate: ['bash', '-c', 'test ! -f fail-me'] } } });
+  const file = path.join(fx.root, '.gw', 'events.jsonl');
+  const read = () => fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const id = JSON.parse((await gw(fx, ['start', '--prompt', 'add retry', '--name', 'retry', '--json'])).stdout).id;
+  fs.writeFileSync(path.join(fx.wt(id, 'b'), 'fail-me'), 'x\n');
+  assert.notStrictEqual((await gw(fx, ['done', id, '-m', 'feat: retry'])).code, 0);
+  fs.rmSync(path.join(fx.wt(id, 'b'), 'fail-me'));
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'retry.txt'), 'one\ntwo\n');
+  const d = await gw(fx, ['done', id, '-m', 'feat: retry']);
+  assert.strictEqual(d.code, 0, d.stderr);
+  const id2 = JSON.parse((await gw(fx, ['start', '--prompt', 'x', '--name', 'gone', '--json'])).stdout).id;
+  assert.strictEqual((await gw(fx, ['abort', id2, '--in-claude', '--yes'])).code, 0);
+
+  const ev = read();
+  for (const e of ev) {
+    assert.deepStrictEqual(Object.keys(e).sort(), ['at', 'details', 'event', 'machine', 'session', 'uid', 'v', 'workspace']);
+    assert.strictEqual(e.machine, os.hostname());
+    assert.strictEqual(e.workspace, path.basename(fx.root));
+  }
+  assert.strictEqual(new Set(ev.map((e) => e.uid)).size, ev.length, 'every event has its own uid');
+  const kinds = ev.map((e) => (e.event === 'turn' ? `turn:${e.details.action}` : e.event === 'gate' ? `gate:${e.details.ok}` : e.event));
+  assert.deepStrictEqual(kinds, ['start', 'turn:held', 'gate:false', 'turn:released', 'fail', 'turn:held', 'gate:true', 'turn:released', 'land', 'start', 'abort']);
+  const failGate = ev.find((e) => e.event === 'gate' && !e.details.ok);
+  assert.deepStrictEqual([failGate.session, failGate.details.repo, failGate.details.gate, failGate.details.exit, failGate.details.timed_out], [id, 'b', 'gate', 1, false]);
+  assert.match(failGate.details.cmd, /test ! -f fail-me/);
+  assert.strictEqual(typeof failGate.details.duration_ms, 'number');
+  assert.match(ev.find((e) => e.event === 'fail').details.error, /\[b\] gate failed/);
+  const land = ev.find((e) => e.event === 'land');
+  assert.deepStrictEqual(land.details.repos, ['a', 'b']);
+  const a = land.details.landed.find((r: { repo: string }) => r.repo === 'a');
+  assert.strictEqual(a.sha, git(fx.origin('a'), ['rev-parse', 'main']));
+  assert.deepStrictEqual([a.files, a.added, a.deleted], [1, 2, 0]);
+  assert.ok(a.commits >= 1);
+  assert.strictEqual(land.details.gate, 'passed');
+
+  // The squash commit carries its session as a trailer, and no other attribution.
+  const body = git(fx.origin('a'), ['log', '-1', '--format=%B', 'main']);
+  assert.match(body, new RegExp(`^feat: retry\\n\\nGw-Session: ${id}$`));
+  assert.strictEqual(git(fx.origin('a'), ['log', '-1', '--format=%(trailers:key=Gw-Session,valueonly)', 'main']).trim(), id);
+
+  // gw log: readable, newest last; filtered by session and by time; --json is the log.
+  const l = await gw(fx, ['log']);
+  assert.strictEqual(l.code, 0, l.stderr);
+  const lines = l.stdout.trim().split('\n');
+  assert.strictEqual(lines.length, ev.length);
+  assert.match(lines[0], /start\s+started "retry" in a, b with claude/);
+  assert.match(lines.find((x) => / gate /.test(x) && /FAILED/.test(x))!, /b gate FAILED \(exit 1\) after [\d.]+s: bash -c test ! -f fail-me/);
+  assert.match(lines.find((x) => / land /.test(x))!, new RegExp(`landed: a ${a.sha.slice(0, 7)} \\+2 -0`));
+  assert.match(lines[lines.length - 1], /abort\s+aborted/);
+  assert.match(lines[0], /^[A-Z][a-z]{2} \d{1,2} \d{1,2}:\d\d [ap]m /, 'a 12-hour clock');
+  const short = id.match(/^WT-\d+/)![0];
+  const bySession = JSON.parse((await gw(fx, ['log', '--session', short, '--json'])).stdout);
+  assert.ok(bySession.length > 0 && bySession.every((e: { session: string }) => e.session === id));
+  assert.deepStrictEqual(JSON.parse((await gw(fx, ['log', '--json'])).stdout), ev);
+  assert.strictEqual(JSON.parse((await gw(fx, ['log', '--since', '1h', '--json'])).stdout).length, ev.length);
+  assert.strictEqual(JSON.parse((await gw(fx, ['log', '--since', '2099-01-01', '--json'])).stdout).length, 0);
+  const bad = await gw(fx, ['log', '--since', 'soon']);
+  assert.notStrictEqual(bad.code, 0);
+  assert.match(bad.stderr, /--since takes a duration/);
+});
+
+test('events: gw run in a workspace logs its turn waited, held and released; outside one nothing is logged', async () => {
+  const fx = makeFixture();
+  const file = path.join(fx.root, '.gw', 'events.jsonl');
+  const read = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  const alone = gw(fx, ['run', '--alone', '--why', 'timing', '--', 'sleep', '1']);
+  await until(() => read().some((e) => e.details.action === 'held'));
+  const r = await gw(fx, ['run', '--', 'bash', '-c', 'exit 3']);
+  assert.strictEqual(r.code, 3);
+  assert.strictEqual((await alone).code, 0);
+  const ev = read().filter((e) => e.event === 'turn');
+  const actions = ev.map((e) => `${e.details.cmd}:${e.details.action}`);
+  assert.deepStrictEqual(actions.filter((x) => x.startsWith('bash')), ['bash -c exit 3:waited', 'bash -c exit 3:held', 'bash -c exit 3:released']);
+  const waited = ev.find((e) => e.details.action === 'waited');
+  assert.match(waited.details.behind[0], /sleep 1 \(alone; timing\)/);
+  const held = ev.find((e) => e.details.cmd === 'bash -c exit 3' && e.details.action === 'held');
+  assert.ok(held.details.waited_ms >= 300, String(held.details.waited_ms));
+  assert.strictEqual(ev.find((e) => e.details.cmd === 'bash -c exit 3' && e.details.action === 'released').details.exit, 3);
+  assert.ok(ev.every((e) => e.session === null));
+
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-out-'));
+  try {
+    const before = read().length;
+    assert.strictEqual((await gw(fx, ['run', '--', 'true'], { cwd: outside, env: { GW_ROOT: '' } })).code, 0);
+    assert.strictEqual(read().length, before);
+  } finally { fs.rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('gw --version prints the version, and status --json reports it', async () => {
+  const fx = makeFixture();
+  const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(GW_TS), '..', 'package.json'), 'utf8'));
+  const v = await gw(fx, ['--version']);
+  assert.strictEqual(v.stdout.trim(), pkg.version);
+  assert.strictEqual(JSON.parse((await gw(fx, ['status', '--json'])).stdout).gw.version, pkg.version);
 });
 
 test('status carries each session\'s size: files, lines, areas and tests per repo, committed and uncommitted, new files included', async () => {

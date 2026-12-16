@@ -3,7 +3,7 @@
  * with a safe one-shot land, a deploy-readiness check, and one queue per machine for
  * work that must not overlap.
  *
- * Seven commands. The `gw()` shell function in gw.sh does what a child process can't
+ * Eight commands. The `gw()` shell function in gw.sh does what a child process can't
  * (cd the shell, launch the interactive agent); this script does all the git, gate and
  * queue work and writes ONE directive line to the file named by $GW_OUT.
  *
@@ -23,6 +23,8 @@
  *               nothing to land.
  *   gw run      wait for a turn on this machine (--alone / --shared, --use <resource>),
  *               run the command, give the turn up when it ends (lib/turns.ts).
+ *   gw log      the workspace's history: starts, gates, turns, lands, failures and
+ *               aborts, from <root>/.gw/events.jsonl (lib/events.ts).
  *
  * Config (gw.config.json at the workspace root) defines the repos, per-repo gates,
  * base branch, launcher, namer, brand color, and optional session gate / warn dirs.
@@ -38,7 +40,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   setWorkspace,
-  run, git, gitOut, slugify, smartSlug, allocateId, parseId,
+  run, git, gitOut, slugify, smartSlug, claimId, parseId,
   ensureSession, removeSession, listSessions, resolveSessionFromCwd,
   assertIsolatedSession, isSessionWorktree, type RepoKey, type RunResult,
   sessionDir, sessionRepoDir, withRepoLandLock, stagedLinkPaths,
@@ -46,7 +48,8 @@ import {
   relinkSession, matchingFiles, type RelinkReport,
 } from './lib/worktrees.js';
 import { promptBox } from './lib/prompt-box.js';
-import { acquire, release, recordJob, withTurn, listTurns, turnLine, type TurnMode, type TurnView } from './lib/turns.js';
+import { acquire, release, recordJob, listTurns, turnLine, whereIs, type Held, type TurnMode, type TurnRequest, type TurnView } from './lib/turns.js';
+import { makeEvent, appendEvent, eventsFile, readEvents, parseSince, sessionMatches, logLine, type EventKind, type GwEvent } from './lib/events.js';
 import {
   loadWorkspace, hexAnsi, CONFIG_NAME,
   DEFAULT_LAUNCHER, DEFAULT_NAMER, DEFAULT_BRAND,
@@ -55,6 +58,11 @@ import {
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url)); // .../gw/src
 const GW_HOME = path.resolve(SCRIPT_DIR, '..');                  // the gw install root
+// gw's own version (package.json). Bumped when a tool that reads gw (the Control agent)
+// needs something new from it; `gw --version` and `gw status --json` report it.
+const GW_VERSION: string = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(GW_HOME, 'package.json'), 'utf-8')).version ?? '0.0.0'; } catch { return '0.0.0'; }
+})();
 
 // ── built-in agent options ───────────────────────────────────────────────────
 // config.ts's DEFAULT_AGENTS (launcher/resume/model presets) is the one table
@@ -104,31 +112,75 @@ function bind(w: Workspace): void {
 function log(s: string): void { process.stderr.write(`gw: ${s}\n`); }
 function die(msg: string): never {
   process.stderr.write(`gw: ${msg}\n`);
-  if (landing) { const id = landing; landing = null; fireHook('fail', { id, error: msg }); }
+  // A turn held when gw stops here is given up by its process ending: say so first.
+  for (const done of [...openTurns].reverse()) done({ failed: true });
+  openTurns.clear();
+  if (landing) { const id = landing; landing = null; record('fail', id, { error: msg.slice(0, 2000) }); }
   process.exit(1);
 }
 
-// ── hooks ── every executable in the hooks dir runs on a session event, so a tool
-// watching sessions (the Gipity Control agent) hears at once instead of polling:
+// ── events and hooks ── every event is appended to the workspace's log
+// (<root>/.gw/events.jsonl, lib/events.ts: what `gw log` reads) and handed to every
+// executable in the hooks dir, so a tool watching sessions (the Gipity Control agent)
+// hears at once instead of polling:
 //   start  a new session was created (before its agent launches)
+//   gate   one gate of `gw done` passed or failed, with its duration
+//   turn   a turn on this machine (gw run, a gate) waited, was held, was released
 //   land   `gw done` landed every changed repo and removed the session
 //   fail   `gw done` stopped (a gate failed, a repo didn't land, ...)
 //   abort  `gw abort` discarded the session
-// Each runs as `<hook> <event>` with one JSON object on stdin, at most 5 s, and can
-// never change what gw does: a missing, slow or failing hook is logged and ignored.
+// Each hook runs as `<hook> <event>` with one JSON object on stdin, at most 5 s, and
+// can never change what gw does: a missing, slow or failing hook is logged and ignored.
 // The dir is per machine, not per workspace: GW_HOOKS_DIR, else ~/.local/share/gw/hooks.
-let landing: string | null = null; // the session `gw done` is landing, for a `fail` hook
+let landing: string | null = null; // the session `gw done` is landing, for a `fail` event
+const openTurns = new Set<(extra?: Record<string, unknown>) => void>(); // logged turns held now, released by die()
 function hooksDir(): string { return process.env.GW_HOOKS_DIR || path.join(os.homedir(), '.local', 'share', 'gw', 'hooks'); }
-function fireHook(event: 'start' | 'land' | 'fail' | 'abort', data: Record<string, unknown>): void {
+/** Log one event in the workspace at `root` and tell the hooks. Never fails a command. */
+function record(event: EventKind, session: string | null, details: Record<string, unknown>, root: string | null = REPO_ROOT ?? null): void {
+  if (!root) return;
+  const e = makeEvent(root, event, session, details);
+  if (!appendEvent(root, e)) log(`could not write the event log ${eventsFile(root)}`);
+  fireHook(e, root);
+}
+// The hook's JSON: the event record (uid, at, machine, workspace, session, event,
+// details), plus root, plus the details again at the top level and the session as
+// `id`, as hooks before the event log got them.
+function fireHook(e: GwEvent, root: string): void {
   let names: string[];
   try { names = fs.readdirSync(hooksDir()).sort(); } catch { return; }
-  const input = JSON.stringify({ event, at: new Date().toISOString(), workspace: path.basename(REPO_ROOT ?? ''), root: REPO_ROOT ?? null, ...data });
+  const input = JSON.stringify({ ...e.details, ...e, root, id: e.session });
   for (const name of names) {
     const file = path.join(hooksDir(), name);
     try { const st = fs.statSync(file); if (!st.isFile() || !(st.mode & 0o111)) continue; } catch { continue; }
-    const r = spawnSync(file, [event], { input, timeout: 5000, stdio: ['pipe', 'ignore', 'pipe'], encoding: 'utf8' });
-    if (r.error || r.status !== 0) log(`hook ${name} (${event}) failed: ${r.error ? r.error.message : `exit ${r.status}`}${r.stderr ? `: ${r.stderr.trim().slice(0, 200)}` : ''}`);
+    const r = spawnSync(file, [e.event], { input, timeout: 5000, stdio: ['pipe', 'ignore', 'pipe'], encoding: 'utf8' });
+    if (r.error || r.status !== 0) log(`hook ${name} (${e.event}) failed: ${r.error ? r.error.message : `exit ${r.status}`}${r.stderr ? `: ${r.stderr.trim().slice(0, 200)}` : ''}`);
   }
+}
+
+// A turn on this machine with its events: `waited` the first time it has to wait,
+// `held` once it starts, `released` when it is given up. A nested turn (its parent
+// already covers it) is no new turn and records nothing. `root` is the workspace the
+// work belongs to (null: outside any, nothing is logged).
+async function acquireLogged(req: TurnRequest, root: string | null, session: string | null, onWait?: (blocking: string[]) => void): Promise<{ held: Held; done: (extra?: Record<string, unknown>) => void }> {
+  const what = { mode: req.mode, uses: req.uses, cmd: req.cmd, ...(req.why ? { why: req.why } : {}) };
+  let waited = false;
+  const held = await acquire(req, (blocking) => {
+    if (!waited) { waited = true; record('turn', session, { action: 'waited', ...what, behind: blocking }, root); }
+    onWait?.(blocking);
+  });
+  if (held.nested) return { held, done: () => {} };
+  record('turn', session, { action: 'held', turn: held.turn.id, ...what, waited_ms: held.waitedMs }, root);
+  const t0 = Date.now();
+  const done = (extra: Record<string, unknown> = {}): void => {
+    if (!openTurns.delete(done)) return; // released once
+    record('turn', session, { action: 'released', turn: held.turn.id, cmd: req.cmd, held_ms: Date.now() - t0, ...extra }, root);
+  };
+  openTurns.add(done);
+  return { held, done };
+}
+async function withLoggedTurn<T>(req: TurnRequest, session: string | null, fn: (held: Held) => Promise<T>, onWait?: (blocking: string[]) => void): Promise<T> {
+  const { held, done } = await acquireLogged(req, REPO_ROOT ?? null, session, onWait);
+  try { return await fn(held); } finally { if (!held.nested) { release(held.turn); done(); } }
 }
 
 // ── pretty output ── color only on a real TTY, so piped/CI output stays clean.
@@ -542,7 +594,9 @@ async function cmdStart(flags: Flags): Promise<void> {
   // the provider defaults unless --model/--effort were passed (matching pre-picker behavior).
   const model = flags.model || picked?.model || (agentKey === 'claude' ? inferred : undefined) || null;
   const effort = flags.effort || (input.choice ? input.effort : null) || null;
-  const id = await allocateId(slug);
+  const claim = await claimId(slug);
+  const id = claim.id;
+  if (claim.via === 'offline') log(`${claim.reason}: this session is ${id}, named for this machine so it can't clash with another's ${id.split('-').slice(0, 2).join('-')}`);
   await ensureSession(WORKTREES_DIR, id, `gw/${id}`, REPO_KEYS);
   await assertIsolatedSession(WORKTREES_DIR, id, REPO_KEYS);
   const selected: SessionAgent = { agent: agentKey, model: model ?? null, effort };
@@ -552,7 +606,7 @@ async function cmdStart(flags: Flags): Promise<void> {
   log(`started ${id} (gw/${id}) across ${REPO_KEYS.join(', ')} with ${agentKey}${desc ? ` on ${desc}` : ''}`);
   if (agentKey === 'claude') seedMcpApproval(sessionDir(WORKTREES_DIR, id));
   const launcher = launchArgv(agent, agent.launcher, selected);
-  fireHook('start', { id, title: slug, dir: sessionDir(WORKTREES_DIR, id), repos: REPO_KEYS, agent: agentKey });
+  record('start', id, { title: slug, number: claim.n, claimed: claim.via, ...(claim.reason ? { claim_note: claim.reason } : {}), dir: sessionDir(WORKTREES_DIR, id), repos: REPO_KEYS, agent: agentKey, model: model ?? null, launch: herdr ? 'herdr' : noLaunch(flags) ? 'scripted' : 'terminal' });
   if (noLaunch(flags)) { reportSession(flags, id, selected, launcher, false); return; }
   if (herdr) { launchInHerdr(flags, id, selected, launcher, prompt ? wrapPrompt(id, prompt) : '', false); return; }
   emit('CD_AND_LAUNCH', sessionDir(WORKTREES_DIR, id), prompt ? b64(wrapPrompt(id, prompt)) : '', b64(launcher.join('\n')));
@@ -652,7 +706,7 @@ async function cmdDone(flags: Flags): Promise<void> {
   if (!pending.length) {
     log(`nothing to merge in ${session}.`);
     await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
-    landing = null; fireHook('land', { id: session, repos: [], pr: false });
+    landing = null; record('land', session, { repos: [], landed: [], pr: false });
     return finishCd(flags);
   }
   log(`${session} changed: ${pending.map((p) => p.repo).join(', ')}`);
@@ -694,7 +748,7 @@ async function cmdDone(flags: Flags): Promise<void> {
   const perRepo = WS.gateLock === 'repo';
   const wsName = path.basename(REPO_ROOT);
   const turnFor = <T>(uses: string[], label: string, fn: () => Promise<T>): Promise<T> =>
-    withTurn({ mode: 'shared', uses, why: `gw done ${session}`, cmd: `gate ${label}` }, (h) => {
+    withLoggedTurn({ mode: 'shared', uses, why: `gw done ${session}`, cmd: `gate ${label}` }, session, (h) => {
       if (h.waitedMs >= 1000) timings.push(`turn wait ${label} ${fmtMs(h.waitedMs)}`);
       return fn();
     }, (blocking) => log(`[${label}] gate waiting for its turn on this machine, behind:\n    ${blocking.join('\n    ')}`));
@@ -735,7 +789,12 @@ async function cmdDone(flags: Flags): Promise<void> {
         log(`[${p.repo}] ${label}: ${gate.join(' ')} ...`);
         const argv = toolchainArgv(gate, p.wt);
         const timeoutMs = gateTimeoutMs(wide ? REPOS[p.repo].gateWideTimeoutMs : null);
-        const g = await repoLocked(p.repo, () => timed(`${label} ${p.repo}`, () => run(argv[0], argv.slice(1), { cwd: p.wt, timeoutMs, env: gateEnv, onStdout: (s) => process.stderr.write(s) })));
+        let ranMs = 0;
+        const g = await repoLocked(p.repo, () => timed(`${label} ${p.repo}`, async () => {
+          const t0 = Date.now();
+          try { return await run(argv[0], argv.slice(1), { cwd: p.wt, timeoutMs, env: gateEnv, onStdout: (s) => process.stderr.write(s) }); } finally { ranMs = Date.now() - t0; }
+        }));
+        record('gate', session, { repo: p.repo, gate: label, cmd: gate.join(' '), ok: !g.timedOut && g.code === 0, exit: g.code, timed_out: g.timedOut, duration_ms: ranMs });
         if (g.timedOut || g.code !== 0) logTimings();
         // A timeout SIGKILLs the process tree and surfaces as `code: null` — say so
         // explicitly instead of the cryptic "gate failed (exit null)" (which historically
@@ -755,7 +814,9 @@ async function cmdDone(flags: Flags): Promise<void> {
           for (const cmd of sg.commands) {
             log(`[${sg.repo}] session gate: ${cmd.join(' ')} ...`);
             const argv = toolchainArgv(cmd, wt);
+            const t0 = Date.now();
             const d = await repoLocked(sg.repo, () => run(argv[0], argv.slice(1), { cwd: wt, timeoutMs: Math.min(gateTimeoutMs(), 5 * 60_000), onStdout: (s) => process.stderr.write(s) }));
+            record('gate', session, { repo: sg.repo, gate: 'session gate', cmd: cmd.join(' '), ok: !d.timedOut && d.code === 0, exit: d.code, timed_out: d.timedOut, duration_ms: Date.now() - t0 });
             if (d.timedOut) die(`session gate TIMED OUT after ${fmtMs(Math.min(gateTimeoutMs(), 5 * 60_000))} and was killed (${cmd.join(' ')}). Re-run gw done. Nothing was merged.`);
             if (d.code !== 0) die(`session gate failed (${cmd.join(' ')}). Fix, commit any regenerated files, then re-run gw done. Nothing was merged.`);
           }
@@ -775,14 +836,19 @@ async function cmdDone(flags: Flags): Promise<void> {
   // 4. Land each changed repo independently (separate git repos can't be atomic);
   // report per repo. Only tear the session down if EVERY repo landed.
   const landed: string[] = [], failed: string[] = [];
+  const facts: LandFacts[] = [];
   for (const p of pending) {
     const r = await timed(`land ${p.repo}`, () => landRepo(p, flags));
     (r.ok ? landed : failed).push(r.ok ? p.repo : `${p.repo}: ${r.reason}`);
+    if (r.ok && r.facts) facts.push(r.facts);
   }
   if (!failed.length) await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
   logTimings();
   if (landed.length) log(flags.pr ? `PR opened: ${landed.join(', ')}` : `merged + pushed: ${landed.join(', ')}`);
-  if (!failed.length) { landing = null; fireHook('land', { id: session, repos: landed, pr: !!flags.pr }); }
+  if (!failed.length) {
+    landing = null;
+    record('land', session, { repos: landed, landed: facts, pr: !!flags.pr, gate: flags.noCheck ? 'skipped' : 'passed', duration_ms: Date.now() - startedAt });
+  }
   if (failed.length) die(`did NOT land:\n  ${failed.join('\n  ')}\n(any repos listed above as landed are already done; ${session} kept for the rest.)`);
   return finishCd(flags);
 }
@@ -937,7 +1003,10 @@ async function syncUnchanged(session: string, branch: string, pending: Pending[]
 // Land ONE repo: build a squash commit in a disposable worktree off origin/<base> and
 // push it (default), or push a namespaced branch + open a PR (--pr). On any failure
 // the session is left intact and the reason is returned.
-async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason?: string }> {
+// What a land did in one repo, for the `land` event: the commit it pushed, how many
+// of the session's own commits it squashed, and its size.
+interface LandFacts { repo: string; sha: string | null; commits: number; files: number; added: number; deleted: number }
+async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason?: string; facts?: LandFacts }> {
   const mainDir = REPOS[p.repo].dir;
   const base = REPOS[p.repo].base;
   const msg = flags.message || await fallbackMessage(p.wt, base, p.name);
@@ -950,10 +1019,11 @@ async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason
     // the body — otherwise a descriptive body lands verbatim in the PR title.
     const [subject, ...bodyLines] = msg.split('\n');
     const body = bodyLines.join('\n').trim();
-    const prBody = `${body ? `${body}\n\n` : ''}Opened by \`gw\`. Gate: ${flags.noCheck ? 'skipped' : 'passed'}.`;
+    const prBody = `${body ? `${body}\n\n` : ''}Opened by \`gw\`. Gate: ${flags.noCheck ? 'skipped' : 'passed'}.\n\nGw-Session: ${p.name}`;
     const pr = await run('gh', ['pr', 'create', '--repo', REPOS[p.repo].slug, '--head', remote, '--base', base, '--title', subject, '--body', prBody], { cwd: mainDir });
     process.stdout.write(pr.stdout); if (pr.stderr) process.stderr.write(pr.stderr);
-    return pr.code === 0 ? { ok: true } : { ok: false, reason: 'gh pr create failed' };
+    const commits = parseInt(await gitOut(p.wt, ['rev-list', '--count', '--no-merges', `origin/${base}..HEAD`]) || '0', 10);
+    return pr.code === 0 ? { ok: true, facts: { repo: p.repo, sha: null, commits, files: 0, added: 0, deleted: 0 } } : { ok: false, reason: 'gh pr create failed' };
   }
 
   // Land via a DISPOSABLE detached worktree built from origin/<base>, so the shared
@@ -972,13 +1042,19 @@ async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason
     // Empty squash = branch already on <base> / no net change. Nothing to land — success.
     if (!(await gitOut(tmp, ['status', '--porcelain']))) { log(`[${p.repo}] already up to date with origin/${base} — nothing to land.`); return { ok: true }; }
 
-    if ((await git(tmp, ['commit', '-m', msg])).code !== 0) return { ok: false, reason: 'commit failed after squash (tree had changes — unexpected)' };
+    // The squash commit names its session in a trailer (and nothing else: no other
+    // attribution), so `git log` on <base> leads back to the session and its events.
+    if ((await git(tmp, ['commit', '-m', msg, '--trailer', `Gw-Session: ${p.name}`])).code !== 0) return { ok: false, reason: 'commit failed after squash (the tree had changes, which was not expected)' };
+    const commits = parseInt(await gitOut(mainDir, ['rev-list', '--count', '--no-merges', `origin/${base}..${p.branch}`]) || '0', 10);
 
     return await withRepoLandLock(mainDir, async () => {
       const pushed = await pushWithRetry(tmp, flags, base);
       if (!pushed.ok) return { ok: false, reason: pushed.reason };
       await fastForwardCanonical(mainDir, base); // keep the shared checkout current; best-effort
-      return { ok: true };
+      const sha = (await gitOut(tmp, ['rev-parse', 'HEAD'])) || null;
+      const st = (await gitOut(tmp, ['diff', '--shortstat', 'HEAD~1', 'HEAD']));
+      const num = (re: RegExp): number => parseInt(re.exec(st)?.[1] ?? '0', 10);
+      return { ok: true, facts: { repo: p.repo, sha, commits, files: num(/(\d+) files? changed/), added: num(/(\d+) insertions?/), deleted: num(/(\d+) deletions?/) } };
     });
   } catch (e) {
     return { ok: false, reason: e instanceof Error ? e.message : String(e) };
@@ -1105,7 +1181,7 @@ async function cmdAbort(flags: Flags): Promise<void> {
   }
   await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`);
   log(`discarded ${session}`);
-  fireHook('abort', { id: session });
+  record('abort', session, { unlanded });
   return finishCd(flags);
 }
 
@@ -1425,7 +1501,9 @@ async function cmdRun(argv: string[]): Promise<void> {
     else die(`unknown flag for gw run: ${a}\n${RUN_USAGE}`);
   }
   const want = mode ?? 'shared';
-  const held = await acquire({ mode: want, uses, why: why.slice(0, 200), cmd: cmd.join(' ').slice(0, 300) }, (blocking) =>
+  // Its events go to the log of the workspace it runs in (none outside one).
+  const where = whereIs(process.cwd());
+  const { held, done } = await acquireLogged({ mode: want, uses, why: why.slice(0, 200), cmd: cmd.join(' ').slice(0, 300) }, where.workspace, where.session, (blocking) =>
     log(`waiting for a turn on this machine (${[want, ...uses].join(', ')}), behind:\n    ${blocking.join('\n    ')}`));
   if (held.waitedMs >= 1000) log(`turn #${held.turn.id} started after ${fmtMs(held.waitedMs)}`);
   const ownGroup = !process.stdin.isTTY;
@@ -1444,9 +1522,29 @@ async function cmdRun(argv: string[]): Promise<void> {
     child.on('error', (e) => { log(`could not run ${cmd[0]}: ${e.message}`); resolve(127); });
     child.on('exit', (c, sig) => resolve(c ?? (sig ? 128 + (os.constants.signals[sig] ?? 0) : 1)));
   });
-  if (!held.nested) release(held.turn);
+  if (!held.nested) { release(held.turn); done({ exit: code }); }
   emit('NONE');
   process.exit(code);
+}
+
+// ── log: the workspace's history ─────────────────────────────────────────────
+
+// `gw log [--since <time>] [--session <id>] [--json]`: what happened in this workspace,
+// from its event log (lib/events.ts), newest last. --since takes 30m, 24h, 7d, 2w or a
+// date; --session a session id or its short form (WT-033). --json prints the events as
+// one JSON array, exactly as logged.
+function cmdLog(flags: Flags): void {
+  let events = readEvents(REPO_ROOT);
+  if (flags.since) {
+    const t = parseSince(flags.since);
+    if (t === null) die(`--since takes a duration (30m, 24h, 7d, 2w) or a date, got "${flags.since}".`);
+    events = events.filter((e) => Date.parse(e.at) >= t);
+  }
+  if (flags.sessionFilter) events = events.filter((e) => sessionMatches(e, flags.sessionFilter));
+  if (flags.json) console.log(JSON.stringify(events, null, 2));
+  else if (!events.length) log(`no events${flags.since || flags.sessionFilter ? ' match' : ' yet'} in ${eventsFile(REPO_ROOT)}`);
+  else for (const e of events) console.log(logLine(e));
+  emit('NONE');
 }
 
 // ── status: one glance at every repo + worktree ──────────────────────────────
@@ -1488,7 +1586,7 @@ async function cmdStatus(flags: Flags, inWorkspace: boolean): Promise<void> {
   const turns = await listTurns();
   if (!inWorkspace) {
     if (flags.session) die(`no ${CONFIG_NAME} here, so no session ${flags.session}: run it inside the workspace.`);
-    if (flags.json) console.log(JSON.stringify({ root: null, turns, sessions: [] }, null, 2));
+    if (flags.json) console.log(JSON.stringify({ gw: { version: GW_VERSION }, root: null, turns, sessions: [] }, null, 2));
     else printTurns(turns);
     emit('NONE');
     return;
@@ -1519,7 +1617,7 @@ async function cmdStatus(flags: Flags, inWorkspace: boolean): Promise<void> {
         idleSeconds: act.last === null ? null : nowSec - act.last, repos, size: await sizeOf(id),
       });
     }
-    console.log(JSON.stringify({ root: REPO_ROOT, turns, sessions: out }, null, 2));
+    console.log(JSON.stringify({ gw: { version: GW_VERSION }, root: REPO_ROOT, turns, sessions: out }, null, 2));
     emit('NONE');
     return;
   }
@@ -1755,7 +1853,7 @@ interface Flags {
   echoPrompt: boolean; simulatePushReject: boolean; force: boolean;
   noContinue: boolean; new: boolean; show: boolean; help: boolean; noLaunch: boolean; json: boolean;
   herdr: boolean; noHerdr: boolean;
-  prompt: string | null; name: string;
+  prompt: string | null; name: string; since: string; sessionFilter: string; version: boolean;
   message: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
   unknown: string[];
 }
@@ -1765,7 +1863,7 @@ function parseFlags(argv: string[]): Flags {
     echoPrompt: false, simulatePushReject: false, force: false,
     noContinue: false, new: false, show: false, help: false, noLaunch: false, json: false,
     herdr: false, noHerdr: false,
-    prompt: null, name: '',
+    prompt: null, name: '', since: '', sessionFilter: '', version: false,
     message: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', unknown: [],
   };
   for (let i = 0; i < argv.length; i++) {
@@ -1789,6 +1887,9 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--no-herdr') f.noHerdr = true;
     else if (a === '--prompt') f.prompt = argv[++i] ?? '';
     else if (a === '--name') f.name = argv[++i] ?? '';
+    else if (a === '--since') f.since = argv[++i] ?? '';
+    else if (a === '--session') f.sessionFilter = argv[++i] ?? '';
+    else if (a === '--version' || a === '-V') f.version = true;
     else if (a === '--echo-prompt') f.echoPrompt = true;
     else if (a === '--simulate-push-reject') f.simulatePushReject = true;
     else if (a === '--rc') f.rc = argv[++i] ?? '';
@@ -1860,6 +1961,11 @@ const HELP = `gw — Grove Workspace
                                               (timing runs); --shared (default): beside
                                               other shared turns (builds). --use name:
                                               also needs that resource to itself (card).
+  gw log [--since 24h|7d|date]                the workspace's history, newest last:
+         [--session WT-id] [--json]           sessions started, gates passed and failed,
+                                              turns waited for and held, lands, failures,
+                                              aborts (from <root>/.gw/events.jsonl)
+  gw --version                                print gw's version
 
 Config: ${CONFIG_NAME} at the workspace root (GW_ROOT overrides discovery).`;
 
@@ -1869,6 +1975,7 @@ const [, , sub, ...rest] = process.argv;
   if (sub === 'run') return cmdRun(rest);
   const flags = parseFlags(rest);
   if (sub === undefined || sub === '--help' || sub === '-h' || sub === 'help') { console.log(HELP); return; }
+  if (sub === '--version' || sub === '-V' || flags.version) { console.log(GW_VERSION); return; }
   // `gw <sub> --help` prints usage and does NOTHING ELSE — never falls through to the
   // command (a stray `gw start --help` used to create a whole session). Unknown flags are
   // a hard error rather than being silently ignored on a session-mutating command.
@@ -1888,6 +1995,7 @@ const [, , sub, ...rest] = process.argv;
     case 'done': return cmdDone(flags);
     case 'abort': return cmdAbort(flags);
     case 'ready': return cmdReady(flags);
-    default: die(`unknown subcommand "${sub}". use: setup | start | done | abort | status | ready | run`);
+    case 'log': return cmdLog(flags);
+    default: die(`unknown subcommand "${sub}". use: setup | start | done | abort | status | ready | run | log`);
   }
 })().catch((e) => die(e instanceof Error ? e.message : String(e)));

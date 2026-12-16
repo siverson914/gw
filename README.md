@@ -13,6 +13,7 @@ gw start    →   type a task; pick Claude, Codex, or Grok; launch it in generic
 $gw-done    →   Codex: the same shared landing workflow
 gw ready    →   "is anything unlanded? safe to deploy?" — one verdict
 gw run      →   wait for a turn on this machine, so a build never spoils a timing run
+gw log      →   what happened here: sessions started, gates, turn waits, lands, failures
 ```
 
 Your live checkouts are **only ever merged into, never edited in place** — so several sessions run side by side without colliding.
@@ -95,6 +96,14 @@ Repos: server, worker
 
 Run `gw done` directly (no agent) and it still builds a structured message from the branch's own commits rather than just the session id. Pass `-m` to override.
 
+Every squash commit ends with one trailer naming its session, and no other attribution:
+
+```
+Gw-Session: WT-071-retry-fix
+```
+
+so `git log --format='%(trailers:key=Gw-Session,valueonly)'` leads from any commit on `main` back to its session and its events in `gw log`.
+
 ## Commands
 
 | Command | What it does |
@@ -108,10 +117,18 @@ Run `gw done` directly (no agent) and it still builds a structured message from 
 | `gw status [WT-id] [--json]` | Every session (or the one named): branch, uncommitted/untracked, ahead/behind, and its size per repo and in total (files, lines added and deleted vs the merge base, new files included, areas touched, whether a test file changed: a fact, not a verdict). Then this machine's turns. `--json` adds per-session unlanded work, idle time, `size`, and, for sessions opened with `--herdr`, the Herdr tab and pane and whether it is still open, plus `turns`. Re-links node_modules farms whose canonical install changed (a session named: all of its farms). Outside a workspace it shows the turns only. |
 | `gw ready [--json]` | Safe to deploy? No session holds unlanded work, every checkout sits exactly on `origin/<base>` (fast-forwarded where it can be). Exit 0 = a deploy ships exactly what landed. It also removes sessions with nothing to land that have been idle 2 days (not one whose Herdr tab is open, nor the one it runs in), listed as `removed`. |
 | `gw run [--alone\|--shared] [--use name]… [--why text] -- <cmd>` | Wait for a turn on this machine, run the command, give the turn up when it ends, crash included. See [Machine turns](#machine-turns-gw-run). |
+| `gw log [--since 24h\|7d\|date] [--session WT-id] [--json]` | The workspace's history, newest last, from its [event log](#the-event-log-gw-log): sessions started, gates passed and failed (with how long they took), turns waited for and held, lands (repos, commits, the pushed sha), failed `done`s and aborts, each with its time and machine. `--session` takes the id or its short form (`WT-071`); `--json` prints the events as logged. |
+| `gw --version` | gw's version (also in `gw status --json` as `gw.version`), so a tool that drives gw can tell when a machine's gw is too old. |
 | `gw abort [WT-id] [--yes]` | Discard a session's branch work in every repo. Base branches are never touched. Agent wrappers use `--in-agent`, which refuses to discard unlanded work unless `--yes` is passed, so an agent can never silently destroy real work. |
 | `/done` or `$gw-done` | Agent-facing wrappers around the same `gw done` engine. Claude also gets `/df` (done without the gate), `/abort`, `/ready`, and `/gw-sessions`; Codex gets `$gw-df`, `$gw-abort`, `$gw-ready`, and `$gw-sessions`. `gw setup` removes the retired `/donedone`. |
 
 Legacy `WS-` session ids created before the `WT-` rename are still resolvable and landable.
+
+### Session ids: one counter per project, on origin
+
+Every machine that holds a project shares one count of session ids, so `WT-071` means one session wherever it started (the `Gw-Session` trailer depends on it). gw claims the number on origin of the workspace's first repo: `gw start` takes N = max(this machine's `<root>/.gw-seq`, the highest `refs/gw/ids/<N>` on origin) + 1 and creates `refs/gw/ids/<N>` with a create-only push (`git push --force-with-lease=refs/gw/ids/<N>: origin <commit>:refs/gw/ids/<N>`), which is refused when the ref exists. Refused, it reads the claimed numbers again and tries the next free one. Each claim points at its own tiny commit (the base's tree, with a message naming the machine), because git takes a push of the same commit to an existing ref as up to date and two machines would both get the number. Nothing on a branch changes; `git ls-remote origin 'refs/gw/ids/*'` lists every claim.
+
+When origin can't be reached (no network, no remote), the id takes this machine's number and name, `WT-072-duck` (and `WT-072-duck-<slug>`), so it can never clash with another machine's `WT-072`. gw says so on stderr, and the `start` event carries `claimed: "offline"` and why. The worktrees then start from the `origin/<base>` last fetched; `gw done` merges the real one in before it lands.
 
 The `gw start` picker gives each provider its own independently ordered row:
 
@@ -191,18 +208,30 @@ gw run --use card -- tools/screenshot.sh                                    # sh
 - **Seeing it.** `gw status` lists running and waiting turns (who, what, why, for how long, waiting for which); `--json` gives them as `turns`. The queue lives in `~/.local/share/gw/turns/` (or `$GW_TURNS_DIR`): one JSON file per turn, plain to read for any tool (the Gipity Control agent shows it per machine). It works with no server and no network.
 - **Limits.** Only work that goes through the queue is coordinated: a build started outside it can still spoil a measurement. An `--alone` turn waits for running shared turns to finish; it never stops them.
 
+## The event log: `gw log`
+
+gw keeps the workspace's history in `<root>/.gw/events.jsonl`: one JSON line per event, appended and never rewritten. Past 4 MB it moves to `events.1.jsonl` (one old file is kept), so it stays small. The root is not a git repo, so the log is never committed.
+
+```json
+{"v":1,"uid":"9f2c41d07a3be815","at":"2026-12-16T21:40:12.511Z","machine":"omarchy","workspace":"Udubu","session":"WT-071-retry-fix","event":"gate","details":{"repo":"server","gate":"gate","cmd":"npm run test:fast","ok":false,"exit":1,"timed_out":false,"duration_ms":48210}}
+```
+
+| Event | When | `details` |
+|---|---|---|
+| `start` | a new session was created, before its agent launches | `title`, `dir`, `repos`, `agent`, `model`, `launch` |
+| `gate` | one gate of `gw done` ran (also the session gate) | `repo`, `gate` (gate, quick gate, wide gate, session gate), `cmd`, `ok`, `exit`, `timed_out`, `duration_ms` |
+| `turn` | a turn on this machine (`gw run` in the workspace, or a gate) | `action`: `waited` (the first time it has to wait, with `behind`), `held` (with `turn`, `waited_ms`), `released` (with `held_ms`, and `exit` for `gw run`); plus `mode`, `uses`, `cmd`, `why` |
+| `land` | `gw done` landed every changed repo and removed the session | `repos` (names), `landed`: per repo `sha`, `commits`, `files`, `added`, `deleted`; `pr`, `gate` (passed or skipped), `duration_ms` |
+| `fail` | `gw done` stopped: a gate failed, a repo didn't land, ... | `error` |
+| `abort` | `gw abort` discarded the session | `unlanded` |
+
+`session` is null for a `gw run` that is in the workspace but not in a session. A `gw run` outside any workspace logs nothing. Writing the log never fails a command.
+
 ## Hooks: telling another tool what happened
 
-Every executable file in `~/.local/share/gw/hooks/` (or `$GW_HOOKS_DIR`) runs on each session event, as `<hook> <event>` with one JSON object on stdin:
+Every executable file in `~/.local/share/gw/hooks/` (or `$GW_HOOKS_DIR`) runs on **every** event in the log above, as `<hook> <event>` with one JSON object on stdin: the event record (`v`, `uid`, `at`, `machine`, `workspace`, `session`, `event`, `details`), plus `root` (the workspace folder), plus, for hooks written before the log, `id` (the session) and the details again at the top level.
 
-| Event | When | JSON (besides `event`, `at`, `workspace`, `root`) |
-|---|---|---|
-| `start` | a new session was created, before its agent launches | `id`, `title`, `dir`, `repos`, `agent` |
-| `land` | `gw done` landed every changed repo and removed the session | `id`, `repos`, `pr` |
-| `fail` | `gw done` stopped: a gate failed, a repo didn't land, ... | `id`, `error` |
-| `abort` | `gw abort` discarded the session | `id` |
-
-A hook gets 5 seconds and can't change what gw does: one that is missing, slow or fails is logged and ignored. The folder is per machine, not per workspace, so a tool installs its hook once (the Gipity Control agent does). Tests point `GW_HOOKS_DIR` at an empty folder.
+A hook gets 5 seconds and can't change what gw does: one that is missing, slow or fails is logged and ignored. The folder is per machine, not per workspace, so a tool installs its hook once (the Gipity Control agent does, and forwards every event to its server). Tests point `GW_HOOKS_DIR` at an empty folder.
 
 ## How launching works (the one bit of plumbing)
 

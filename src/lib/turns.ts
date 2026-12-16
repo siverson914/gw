@@ -164,7 +164,8 @@ export function covers(held: { mode: TurnMode; uses: string[] }, want: { mode: T
 
 // ── where the caller is ──────────────────────────────────────────────────────
 
-function whereIs(cwd: string): { workspace: string | null; session: string | null } {
+/** The gw workspace root and session a folder is in, if any. */
+export function whereIs(cwd: string): { workspace: string | null; session: string | null } {
   const m = cwd.match(/^(.*)\/\.worktrees\/((?:WT|WS)-\d{3,}[^/]*)(?:\/|$)/);
   if (m) return { workspace: m[1], session: m[2] };
   for (let d = cwd; ; d = path.dirname(d)) {
