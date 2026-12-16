@@ -37,7 +37,7 @@ Pick one:
 env -u GW_ROOT __GW_TSX__ "__GW_TS__" status --json
 ```
 
-This prints `{"root", "sessions": [{"id", "dir", "hasUnlandedWork", "unlanded", "lastActivityAt", "idleSeconds", "herdr", "repos": [{"key", "dir", "branch", "uncommitted", "untracked", "unlandedCommits"}]}]}`. A session with `hasUnlandedWork: false` has nothing to land. `herdr` is `null` unless the session was opened with `--herdr`; then it's `{"workspace", "tab", "pane", "openedAt", "open"}`, where `open` says whether that pane still exists (`null` when you're outside Herdr). Use it to find a tab's agent again if you've lost the ids from the start record.
+This prints `{"root", "turns", "sessions": [{"id", "dir", "hasUnlandedWork", "unlanded", "lastActivityAt", "idleSeconds", "herdr", "size", "repos": [{"key", "dir", "branch", "uncommitted", "untracked", "unlandedCommits"}]}]}`. `turns` is this machine's queue: each running or waiting `gw run` and gate, with `state`, `mode`, `uses`, `why`, `session` and `waitingFor`. A session with `hasUnlandedWork: false` has nothing to land. `herdr` is `null` unless the session was opened with `--herdr`; then it's `{"workspace", "tab", "pane", "openedAt", "open"}`, where `open` says whether that pane still exists (`null` when you're outside Herdr). Use it to find a tab's agent again if you've lost the ids from the start record.
 
 ## 4. Land a session
 
@@ -61,7 +61,7 @@ EOF
 - It commits pending edits, merges `origin/<base>` in, runs every changed repo's gate, squash-merges, pushes, and removes the session's worktrees. One red gate lands nothing.
 - Success is the printed `merged + pushed: …` line.
 - A non-zero exit keeps the session for recovery, and the command is **idempotent**: fix what it names (a gate failure → fix the code under that repo's worktree dir; a merge conflict → resolve it in the named worktree and commit), then re-run the **same** command. A push race just needs a re-run.
-- Several sessions can be landed one after another. Gates are serialized per workspace automatically.
+- Several sessions can be landed one after another. Each gate waits for its turn on the machine automatically (one gate per workspace at a time, never beside a `gw run --alone` job), so don't add waits of your own.
 
 ## 5. Discard a session
 
@@ -77,6 +77,6 @@ If it refuses because the session has unlanded work, **do not** add `--yes` on y
 env -u GW_ROOT __GW_TSX__ "__GW_TS__" ready --json
 ```
 
-This prints `{"ready", "sessions": [...], "repos": [{"key", "branch", "notes", "blocking"}], "warnings", "problems"}` and exits 0 only when nothing is unlanded and every canonical checkout sits exactly on `origin/<base>`.
+This prints `{"ready", "sessions": [...], "repos": [{"key", "branch", "notes", "blocking"}], "warnings", "problems", "removed"}` and exits 0 only when nothing is unlanded and every canonical checkout sits exactly on `origin/<base>`.
 
 Report back to the user per session: its id, what was done, and whether it landed (and to which repos), was discarded, or is still open.

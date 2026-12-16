@@ -12,7 +12,12 @@ gw start   → branch every repo off origin/<base> into .worktrees/<id>/, launch
 gw done    → commit → merge origin/<base> in → run every changed repo's gate → squash-merge → push → remove worktrees
 gw abort   → discard the session (base branches never touched)
 gw ready   → "is anything unlanded, and does every checkout match origin?" (exit 0 = safe to deploy)
+gw status  → every session, and this machine's turns
+gw setup   → make gw work here (shell, workspace, commands, skills); safe to re-run
+gw run     → wait for a turn on this machine (--alone / --shared, --use <resource>), run, give it up
 ```
+
+Seven commands (agreed with Steve, 2026-12-15). A new need goes into one of them as a flag before it becomes an eighth.
 
 It has two audiences:
 - **A human in a terminal.** `gw start` opens a prompt box, then cd's into the session and launches Claude, Codex, Grok, or agy.
@@ -24,12 +29,13 @@ It has two audiences:
 |---|---|
 | `gw.sh` | The `gw` shell function. It exists only because a child process can't `cd` your shell or hand it the terminal. It runs `src/gw.ts`, reads **one directive line** from the file `$GW_OUT` names (`CD` / `CD_AND_LAUNCH` / `NONE` + dir + base64 prompt + base64 launcher argv), and acts on it. It exports `GW_HOME` when sourced, which is required for shells rebuilt from a snapshot, such as Claude Code's Bash tool. |
 | `gw-launch.sh` | Used only by `gw start --herdr`. The new Herdr tab runs `sh gw-launch.sh <session>/.gw-launch`, which decodes the staged launcher argv and prompt, deletes the file, and `exec`s the agent. This keeps the prompt out of `herdr pane run` and needs no `gw` function in the tab's shell. |
-| `src/gw.ts` | Every subcommand: flag parsing, start/done/abort/status/ready/prune/init/setup/install/doctor. |
-| `src/lib/worktrees.ts` | git plumbing: session ids (`allocateId`, `parseId`), worktree creation and removal, isolation checks, locks, namer (`smartSlug`). |
+| `src/gw.ts` | Every subcommand: flag parsing, setup/start/done/abort/status/ready/run. |
+| `src/lib/worktrees.ts` | git plumbing: session ids (`allocateId`, `parseId`), worktree creation and removal, isolation checks, short locks, namer (`smartSlug`). |
+| `src/lib/turns.ts` | The machine queue behind `gw run` and the gate: one JSON file per turn in `~/.local/share/gw/turns/`, the conflict rule, liveness by pid and start time, nesting through `GW_TURN`. |
 | `src/lib/prompt-box.ts` | The TTY prompt editor and agent/model/effort picker. |
 | `src/config.ts` | Loads `gw.config.json` and holds the built-in agent presets (`DEFAULT_AGENTS`). |
 | `commands/*.md` | Agent instructions. `gw setup` installs them to `~/.claude/commands/`, and as Codex/agy `SKILL.md`s, replacing `__GW_TSX__` / `__GW_TS__` with this machine's paths. They must never contain a workspace path, and must call gw as `env -u GW_ROOT … gw.ts` (a test enforces this). |
-| `templates/workspace-agents.md` | The block `gw setup`/`gw init` keeps up to date between `<!-- gw:begin -->` / `<!-- gw:end -->` markers in a workspace's `CLAUDE.md` and `AGENTS.md`. |
+| `templates/workspace-agents.md` | The block `gw setup` keeps up to date between `<!-- gw:begin -->` / `<!-- gw:end -->` markers in a workspace's `CLAUDE.md` and `AGENTS.md`. |
 | `test/gw.test.ts`, `test/fixture.ts` | End-to-end suite: the real CLI against throwaway workspaces with local bare-repo "origins". Nothing is mocked. |
 | `scripts/model-check.ts` | Daily check (systemd timer `gw-model-check`) that alerts when a provider starts or stops serving a model. It never edits `DEFAULT_AGENTS`; update them by hand and log it in `docs/model-log.md`. |
 | `docs/` | Postmortems. Read `postmortem-stale-deploy.md` before touching the post-land fast-forward. |
@@ -59,5 +65,6 @@ These exist because each was violated once:
 - **`linkPaths` are never committed or deleted.** A tracked one would otherwise land as a deletion (the `.env` wipe).
 - **`abort --in-agent` refuses to discard unlanded work without `--yes`.** Agents must ask the user first.
 - **Canonical checkouts only ever move with `--ff-only`,** and gw warns loudly when one is left behind origin.
+- **A turn is held exactly while its work runs.** Never a timer or a heartbeat: liveness is the gw pid or the job's process group, each checked against its start time. A nested request that its turn doesn't cover is refused, never queued behind its own parent.
 - **The prompt is never `eval`'d.** It travels base64-encoded as one argv word. The launcher argv is newline-joined, because model names can contain spaces.
 - **A scripted start (`--prompt`/`--name`) always creates a new session.** A non-TTY `gw.sh` never `cd`s or launches.

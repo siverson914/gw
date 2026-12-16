@@ -5,7 +5,7 @@
  * `gw.config.json` at its root describing them. Everything Gipity-specific in the
  * original gw (the repo list, the per-repo gates, the brand color, the launcher,
  * the session-level drift gate) now lives in that file, so one gw serves any
- * project. `gw init` writes the file by autodetecting whatever it can.
+ * project. `gw setup` writes the file by autodetecting whatever it can.
  *
  * Discovery (runs-from-anywhere, grove-style): GW_ROOT wins; otherwise walk up
  * from the cwd until a `gw.config.json` is found — so commands work from inside a
@@ -62,7 +62,8 @@ export interface RawConfig {
   herdr?: boolean;                     // inside Herdr, `gw start` opens the session in a new Herdr tab by default
                                        // (as if --herdr were passed); ignored outside Herdr. --no-herdr overrides.
   sessionGate?: SessionGate | null;
-  gateLock?: 'workspace' | 'repo';     // what one running gate holds: the whole workspace (default) or its own repo
+  gateLock?: 'workspace' | 'repo' | 'none'; // the gate resource a running gate holds in the machine queue: the
+                                       // whole workspace's (default), its own repo's, or none (only a shared turn)
   warnDirs?: WarnDir[];
   repos: Array<Partial<RepoCfg> & { key: string; dir: string }>;
 }
@@ -106,7 +107,7 @@ export interface Workspace {
   docker: boolean;
   herdr: boolean;
   sessionGate: SessionGate | null;
-  gateLock: 'workspace' | 'repo';
+  gateLock: 'workspace' | 'repo' | 'none';
   warnDirs: WarnDir[];
   repos: Record<string, RepoCfg>;
   repoKeys: string[];
@@ -195,7 +196,7 @@ export function findRoot(start = process.cwd()): string | null {
     if (fs.existsSync(path.join(root, CONFIG_NAME))) return root;
     // GW_ROOT is set but holds no config. gw.sh falls GW_ROOT back to $PWD when it
     // can't find a workspace, so an unconfigured dir lands here — don't trust it, or
-    // we'd mask the helpful "run gw init" message with a raw ENOENT. Fall through to
+    // we'd mask the helpful "run gw setup" message with a raw ENOENT. Fall through to
     // the walk-up from `start` (a real, config-bearing GW_ROOT already returned above).
   }
   let dir = path.resolve(start);
@@ -214,7 +215,7 @@ export function loadWorkspace(start = process.cwd()): Workspace {
   if (!root) {
     throw new Error(
       `no ${CONFIG_NAME} found here or in any parent.\n` +
-      `Run \`gw init\` in the directory that holds your repos to create one.`,
+      `Run \`gw setup\` in the directory that holds your repos to create one.`,
     );
   }
   const configPath = path.join(root, CONFIG_NAME);
@@ -304,7 +305,7 @@ export function loadWorkspace(start = process.cwd()): Workspace {
     docker: raw.docker ?? false,
     herdr: raw.herdr ?? false,
     sessionGate: raw.sessionGate ?? null,
-    gateLock: raw.gateLock === 'repo' ? 'repo' : 'workspace',
+    gateLock: raw.gateLock === 'repo' || raw.gateLock === 'none' ? raw.gateLock : 'workspace',
     warnDirs: raw.warnDirs ?? [],
     repos,
     repoKeys: Object.keys(repos),

@@ -6,10 +6,10 @@
 # itself, based on one directive line the helper writes to a temp file ($GW_OUT).
 # Same pattern as nvm / zoxide / direnv.
 #
-# Install: from the cloned repo, `npm install` then `npm run gw install` — that appends
+# Install: from the cloned repo, `npm install` then `npm run gw setup`, which appends
 #     source /path/to/gw/gw.sh
-# to your shell rc for you (idempotent; --rc <file> to target one, --print to just show
-# the line). Then open a new shell, `gw doctor` to verify, and `gw init` in the directory
+# to your shell rc for you (idempotent; --rc <file> to target one). Then open a new shell and run
+# `gw setup` again in the directory
 # that holds your repos (once per workspace).
 #
 # GW_HOME  = where gw is installed (this file's dir) — holds tsx + src/gw.ts.
@@ -54,7 +54,7 @@ gw() {
       if [ -f "$d/gw.config.json" ]; then root="$d"; break; fi
       d="$(dirname "$d")"
     done
-    # `gw init`/`gw setup`/help can run without a config — fall back to $PWD.
+    # `gw setup`, `gw status`, `gw run` and help can run without a config: fall back to $PWD.
     [ -z "$root" ] && root="$PWD"
   fi
 

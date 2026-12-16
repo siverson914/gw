@@ -1,79 +1,52 @@
 /**
  * gw — Grove Workspace: parallel, isolated agent work-sessions across many git repos,
- * with a safe one-shot land and a deploy-readiness check.
+ * with a safe one-shot land, a deploy-readiness check, and one queue per machine for
+ * work that must not overlap.
  *
- * Subcommands, all driven by the `gw()` shell function in gw.sh (which does the
- * things a child process can't: cd the shell and launch the interactive agent). This
- * script does ALL the git/gh/gate work and writes ONE directive line to the file
- * named by $GW_OUT for the shell to act on.
+ * Seven commands. The `gw()` shell function in gw.sh does what a child process can't
+ * (cd the shell, launch the interactive agent); this script does all the git, gate and
+ * queue work and writes ONE directive line to the file named by $GW_OUT.
  *
- *   gw install          wire the `gw` shell function into your rc (~/.bashrc or
- *                       ~/.zshrc), idempotently — the one first-run step a child
- *                       process can't do for you. Run once as `npm run gw install`.
- *   gw doctor           preflight: git/gh/node/tsx/Claude/Codex/Grok + whether the shell is
- *                       wired up + whether you're in a workspace. Run this first.
- *   gw init             scaffold a workspace: detect sibling repos (or clone the
- *                       ones named with --repo), write gw.config.json, install the
- *                       Claude commands and Codex skills.
- *   gw start [prompt]   put EVERY repo on a fresh `gw/<name>` branch off origin/<base>,
- *                       then the shell cd's into <root>/.worktrees/<id> and launches
- *                       the configured agent — so every repo sits side-by-side and you
- *                       edit any of them in one session. On a TTY the prompt box carries
- *                       a Run-with row under it (write prompt -> pick agent/model -> Go),
- *                       opening on the last selection used.
- *                       Resuming (an explicit session-id, or
- *                       a bare `gw start` from inside a session worktree) re-enters that
- *                       session and CONTINUES the prior agent conversation by default
- *                       (--no-continue for a clean one; --new forces a brand-new session).
- *                       Agents/scripts: --prompt <text> --name <slug> --json creates a NEW
- *                       session with no cd and no launch, printing a JSON record.
- *                       --herdr (inside Herdr) opens the session in a new Herdr tab
- *                       and launches the agent there; the caller's pane keeps focus.
- *   gw done   [--pr]    for EVERY repo you actually changed: merge origin/<base> in
- *                       (so the gate sees the integrated result, not the stale branch;
- *                       --no-sync opts out) -> gate -> squash-merge to <base> + push
- *                       (default), or push a branch + open a PR (--pr). Untouched repos
- *                       are skipped. All gates run before any merge, so one red gate
- *                       lands nothing. Only one gate runs at a time per workspace (a
- *                       lock serializes concurrent `gw done`s so their suites don't
- *                       starve shared test resources); --no-lock opts out, and
- *                       "gateLock": "repo" in gw.config.json makes it one gate at a
- *                       time per REPO instead.
- *   gw abort            discard every repo's branch work; <base> is never touched.
- *   gw status [--json]  one-glance check of EVERY repo + worktree: branch,
- *                       uncommitted/untracked, ahead/behind upstream.
- *   gw ready [--json]   the "done-done" check: verifies NO session still holds unlanded
- *                       work, fast-forwards each canonical checkout to origin/<base>
- *                       (--ff-only), prints a READY / NOT-ready verdict. Exit 0 = safe
- *                       to deploy.
- *   gw prune            remove fully-landed, idle sessions (nothing a /done would land).
- *   gw relink [id|--all] re-sync a session's node_modules farm with the canonical install
- *                       (done/start/status also do it), so deps landed elsewhere show up.
- *                       --older-than <dur>, --dry-run, --yes.
- *   gw setup            (re)install Claude commands + Codex skills, refresh the gw guidance
- *                       block in the workspace's CLAUDE.md/AGENTS.md, and check tools/repos.
+ *   gw setup    make gw work here, safe to re-run: check the tools, wire the shell rc,
+ *               make the workspace if there is none (asks first), install the slash
+ *               commands, skills, guidance block and write guard. --check only reports.
+ *   gw start    put EVERY repo on a fresh `gw/<name>` branch off origin/<base> under
+ *               <root>/.worktrees/<id>/ and launch the agent there (or resume one).
+ *               Agents/scripts: --prompt --name --json (no cd, no launch), or --herdr.
+ *   gw done     for every repo actually changed: merge origin/<base> in, gate (in a
+ *               shared turn on this machine), squash-merge to <base> and push, or --pr.
+ *               All gates run before any merge, so one red gate lands nothing.
+ *   gw abort    discard a session; <base> is never touched.
+ *   gw status   every session (repos, size, Herdr tab) and this machine's turns.
+ *   gw ready    safe to deploy? Nothing unlanded, every checkout exactly origin/<base>
+ *               (fast-forwarded where it can be). Removes sessions idle 2 days with
+ *               nothing to land.
+ *   gw run      wait for a turn on this machine (--alone / --shared, --use <resource>),
+ *               run the command, give the turn up when it ends (lib/turns.ts).
  *
  * Config (gw.config.json at the workspace root) defines the repos, per-repo gates,
  * base branch, launcher, namer, brand color, and optional session gate / warn dirs.
  * See config.ts. GW_ROOT overrides discovery; GW_BASE overrides the integration
- * branch (tests run against a disposable branch); GW_OUT names the directive file.
+ * branch (tests run against a disposable branch); GW_OUT names the directive file;
+ * GW_TURNS_DIR the machine's queue (default ~/.local/share/gw/turns).
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   setWorkspace,
   run, git, gitOut, slugify, smartSlug, allocateId, parseId,
   ensureSession, removeSession, listSessions, resolveSessionFromCwd,
   assertIsolatedSession, isSessionWorktree, type RepoKey, type RunResult,
-  sessionDir, sessionRepoDir, withRepoLandLock, withGateLock, stagedLinkPaths,
+  sessionDir, sessionRepoDir, withRepoLandLock, stagedLinkPaths,
   landTmpRoot, landTmpDir, sweepLandTmp, activityLabel, toolchainArgv,
   relinkSession, matchingFiles, type RelinkReport,
 } from './lib/worktrees.js';
 import { promptBox } from './lib/prompt-box.js';
+import { acquire, release, recordJob, withTurn, listTurns, turnLine, type TurnMode, type TurnView } from './lib/turns.js';
 import {
   loadWorkspace, hexAnsi, CONFIG_NAME,
   DEFAULT_LAUNCHER, DEFAULT_NAMER, DEFAULT_BRAND,
@@ -710,25 +683,22 @@ async function cmdDone(flags: Flags): Promise<void> {
   logRelink(session, relinkSession(WORKTREES_DIR, session));
 
   // 3. Gate ALL changed repos first — one red gate stops everything, nothing merged.
-  // The whole gate phase runs under a workspace-wide lock (unless --no-lock) so only
-  // one `gw done` exercises the shared test resources (DB/Redis/sandbox) at a time;
-  // concurrent suites used to starve each other into OOM-kills ("gate failed (exit
-  // null)"). Landing is NOT locked — it's seconds and already concurrency-safe.
-  // With "gateLock": "repo" in gw.config.json the lock is per repo instead: a repo's
-  // gate waits only for another gate of the SAME repo, so a quick gate in one repo is
-  // not queued behind a long one in another. A session takes one repo's lock at a time
-  // (never two at once), so two sessions can't deadlock. Only for workspaces whose
-  // repos' gates don't share a test DB or other single resource.
+  // Gates take a turn in this machine's queue (lib/turns.ts): a shared turn, so they
+  // overlap other builds and gates but never run beside an --alone job (a timing run),
+  // holding the workspace's gate resource so only one gate of this workspace runs at a
+  // time (concurrent suites used to starve a shared test DB into OOM-kills, "gate failed
+  // (exit null)"). Landing takes no turn: it's seconds and already concurrency-safe.
+  // "gateLock": "repo" holds one resource per repo instead (a repo's gate waits only for
+  // another gate of the SAME repo; a session holds one repo's at a time, so two sessions
+  // can't deadlock), and "none" holds no gate resource at all: only the shared turn.
   const perRepo = WS.gateLock === 'repo';
-  const repoLocked = <T>(repo: string, fn: () => Promise<T>): Promise<T> => {
-    if (!perRepo || flags.noLock) return fn();
-    const asked = Date.now();
-    return withGateLock(path.join(WORKTREES_DIR, `gw-gate-${repo}.lock`), () => {
-      const waited = Date.now() - asked;
-      if (waited >= 1000) timings.push(`lock wait ${repo} ${fmtMs(waited)}`);
+  const wsName = path.basename(REPO_ROOT);
+  const turnFor = <T>(uses: string[], label: string, fn: () => Promise<T>): Promise<T> =>
+    withTurn({ mode: 'shared', uses, why: `gw done ${session}`, cmd: `gate ${label}` }, (h) => {
+      if (h.waitedMs >= 1000) timings.push(`turn wait ${label} ${fmtMs(h.waitedMs)}`);
       return fn();
-    }, { onWait: () => log(`[${repo}] another gw gate for this repo is running — waiting for it to finish before starting this one (use --no-lock to skip)...`) });
-  };
+    }, (blocking) => log(`[${label}] gate waiting for its turn on this machine, behind:\n    ${blocking.join('\n    ')}`));
+  const repoLocked = <T>(repo: string, fn: () => Promise<T>): Promise<T> => perRepo ? turnFor([`gate:${wsName}/${repo}`], repo, fn) : fn();
   if (!flags.noCheck) {
     const runGates = async () => {
       for (const p of pending) {
@@ -793,15 +763,8 @@ async function cmdDone(flags: Flags): Promise<void> {
         }
       }
     };
-    if (flags.noLock || perRepo) await runGates();
-    else {
-      const asked = Date.now();
-      await withGateLock(path.join(WORKTREES_DIR, 'gw-gate.lock'), () => {
-        const waited = Date.now() - asked;
-        if (waited >= 1000) timings.push(`lock wait ${fmtMs(waited)}`);
-        return runGates();
-      }, { onWait: () => log('another gw gate is running — waiting for it to finish before starting this one (use --no-lock to skip)...') });
-    }
+    if (perRepo) await runGates();
+    else await turnFor(WS.gateLock === 'none' ? [] : [`gate:${wsName}`], wsName, runGates);
   }
 
   if (flags.dryRun) {
@@ -894,22 +857,6 @@ async function sessionSize(session: string): Promise<RepoSize[]> {
     });
   }
   return out;
-}
-
-async function cmdSize(flags: Flags): Promise<void> {
-  const session = resolveSession(flags);
-  if (!session) die('no gw session: run it from inside a session worktree, or pass the session id (gw size WT-NNN).');
-  if (!listSessions(WORKTREES_DIR).includes(session)) die(`no session ${session}`);
-  const repos = await sessionSize(session);
-  const total = { files: 0, added: 0, deleted: 0 };
-  for (const r of repos) { total.files += r.files; total.added += r.added; total.deleted += r.deleted; }
-  const tests = repos.some((r) => r.tests);
-  if (flags.json) process.stdout.write(JSON.stringify({ id: session, repos, total, tests }) + '\n');
-  else {
-    for (const r of repos) process.stdout.write(`${r.repo}\t${r.files} files\t+${r.added} -${r.deleted}\t${r.areas.join(',')}${r.tests ? '\ttests' : ''}\n`);
-    process.stdout.write(`total\t${total.files} files\t+${total.added} -${total.deleted}${tests ? '\ttests' : '\tno tests'}\n`);
-  }
-  emit('NONE');
 }
 
 // Build the squash message when no -m was passed — i.e. a manual `gw done`, NOT the
@@ -1133,22 +1080,9 @@ function logRelink(session: string, results: Array<{ repo: RepoKey; rel: string;
       log(`[${repo}] ${session} ${rel}: relinked to canonical (+${report.added.length} -${report.removed.length})${report.added.length ? `, new: ${report.added.slice(0, 5).join(', ')}${report.added.length > 5 ? ', ...' : ''}` : ''}`);
     }
     if (report.foreign.length) {
-      log(`[${repo}] ${session} ${rel}: WARNING real files where gw links belong (${report.foreign.slice(0, 5).join(', ')}${report.foreign.length > 5 ? ', ...' : ''}). Something ran npm install in this worktree. Delete them and run \`gw relink ${session}\`; install deps in the canonical checkout only.`);
+      log(`[${repo}] ${session} ${rel}: WARNING real files where gw links belong (${report.foreign.slice(0, 5).join(', ')}${report.foreign.length > 5 ? ', ...' : ''}). Something ran npm install in this worktree. Delete them (gw done relinks the farm before its gate); install deps in the canonical checkout only.`);
     }
   }
-}
-
-// `gw relink [<id>|--all]`: rebuild node_modules farms against the canonical install.
-// Run after `npm install` in a canonical checkout so open sessions see new deps.
-async function cmdRelink(flags: Flags): Promise<void> {
-  const sessions = flags.all ? listSessions(WORKTREES_DIR) : [resolveSession(flags)].filter((s): s is string => !!s);
-  if (!sessions.length) die('no gw session: run inside a session worktree, pass its id (gw relink WT-NNN), or use --all.');
-  for (const id of sessions) {
-    const results = relinkSession(WORKTREES_DIR, id);
-    logRelink(id, results);
-    if (results.every((r) => !r.report.added.length && !r.report.removed.length && !r.report.foreign.length)) log(`${id}: node_modules already match canonical.`);
-  }
-  emit('NONE');
 }
 
 async function cmdAbort(flags: Flags): Promise<void> {
@@ -1175,7 +1109,7 @@ async function cmdAbort(flags: Flags): Promise<void> {
   return finishCd(flags);
 }
 
-// ── install / doctor: first-run shell wiring + environment check ──────────────
+// ── shell wiring (used by setup) ──────────────────────────────────────────────
 
 // The exact line a shell rc needs so the `gw` function exists in every new shell.
 // Always an ABSOLUTE path to THIS checkout's gw.sh — never a hardcoded ~/gw — so gw
@@ -1184,7 +1118,7 @@ function sourceLine(): string { return `source ${path.join(GW_HOME, 'gw.sh')}`; 
 
 // rc files (that exist) already sourcing THIS gw.sh — so install is idempotent and
 // doctor can report whether the shell is wired up. Accepts either the literal
-// absolute path (what `gw install` writes) or a `source "$GW_HOME/gw.sh"` line
+// absolute path (what `gw setup` writes) or a `source "$GW_HOME/gw.sh"` line
 // paired with an `export GW_HOME=` set to this checkout — the setup gw.sh itself
 // now prefers, since GW_HOME survives a shell-snapshot re-source that breaks
 // self-location (see the GW_HOME guard in gw.sh).
@@ -1219,91 +1153,6 @@ function defaultRc(): string {
     if (fs.lstatSync(main).isSymbolicLink() && fs.existsSync(local)) return local;
   } catch { /* main rc absent */ }
   return main;
-}
-
-// `gw install` — wire `gw` into the shell rc, idempotently. This is the ONE step a
-// child process normally can't do for you, so we make it a first-class command (run it
-// once as `npm run gw install` before the function exists). --print just emits the line
-// (for piping/manual setups); --rc <path> targets a specific rc.
-async function cmdInstall(flags: Flags): Promise<void> {
-  const line = sourceLine();
-  if (flags.print) { console.log(line); emit('NONE'); return; }
-
-  const rc = flags.rc ? path.resolve(flags.rc) : defaultRc();
-  const already = rcFilesSourcing();
-  if (already.includes(rc)) { log(`already installed in ${rc} — nothing to do.`); emit('NONE'); return; }
-  if (already.length) log(`note: gw.sh is also sourced from ${already.join(', ')}`);
-
-  try {
-    fs.appendFileSync(rc, `\n# gw — Grove Workspace\n${line}\n`);
-  } catch (e) {
-    log(`could not write ${rc}: ${e instanceof Error ? e.message : String(e)}`);
-    log(`add this line to your shell rc by hand:\n  ${line}`);
-    emit('NONE'); return;
-  }
-  log(`added to ${rc}:  ${line}`);
-  log(`open a new shell (or: source ${rc}), then \`gw doctor\` to verify, and \`gw init\` in the dir that holds your repos.`);
-  emit('NONE');
-}
-
-// `gw doctor` — preflight the environment so the next person sees ✓/✗ up front instead
-// of discovering each gap mid-command. Exits non-zero only on a MISSING REQUIRED tool.
-async function cmdDoctor(): Promise<void> {
-  const tick = (ok: boolean) => (ok ? 'ok ' : '!! ');
-  let missingRequired = false;
-
-  const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
-  const nodeOk = nodeMajor >= 18;
-  if (!nodeOk) missingRequired = true;
-  log(`${tick(nodeOk)}node ${process.versions.node}${nodeOk ? '' : ' — gw needs node >= 18'}`);
-
-  // gw.sh prefers the local tsx; npx is a slow fallback. Treat a missing local tsx as
-  // a required gap — it means `npm install` wasn't run here.
-  const tsxOk = fs.existsSync(path.join(GW_HOME, 'node_modules', '.bin', 'tsx'));
-  if (!tsxOk) missingRequired = true;
-  log(`${tick(tsxOk)}tsx (local)${tsxOk ? '' : ` — run 'npm install' in ${GW_HOME}`}`);
-
-  const tools: Array<[string, boolean, string]> = [
-    ['git', true, 'required for everything'],
-    ['gh', false, 'only for --pr and `gw init --repo`'],
-    ...AGENT_TABLE.map((a): [string, boolean, string] => [a.binary, false, a.doctorNote]),
-  ];
-  for (const [bin, required, note] of tools) {
-    const found = (await run('bash', ['-lc', `command -v ${bin}`])).code === 0;
-    if (required && !found) missingRequired = true;
-    log(`${tick(found || !required)}${pad(bin, 8)}${found ? '' : ` missing — ${note}`}`);
-  }
-
-  const sourced = rcFilesSourcing();
-  log(sourced.length
-    ? `ok shell: gw.sh sourced from ${sourced.join(', ')}`
-    : `!! shell: gw.sh not sourced in any rc — run \`gw install\` (or add: ${sourceLine()})`);
-
-  // gw.sh exports GW_HOME when sourced; agent shells that rebuild `gw` from a snapshot
-  // (Claude Code) depend on it. Unset here = an old gw.sh was sourced, or a stale shell.
-  log(process.env.GW_HOME
-    ? `ok GW_HOME=${process.env.GW_HOME}`
-    : `.. GW_HOME not exported — agent shells (e.g. Claude Code) may fail to find gw; open a new shell (and restart the agent)`);
-
-  // Herdr is optional: only `gw start --herdr` (or "herdr": true) needs it.
-  if (inHerdr()) {
-    const herdrOk = (await run('bash', ['-lc', 'command -v herdr'])).code === 0;
-    log(`${tick(herdrOk)}herdr: inside workspace ${process.env.HERDR_WORKSPACE_ID}${herdrOk ? '; gw start --herdr available' : ', but the herdr CLI is not on PATH'}`);
-  } else {
-    log('.. herdr: not inside Herdr (gw start --herdr needs a Herdr pane)');
-  }
-
-  // Workspace is optional — doctor runs anywhere. Report it if we're in one.
-  try {
-    const w = loadWorkspace();
-    log(`ok workspace: ${w.root} (${w.repoKeys.length} repo(s): ${w.repoKeys.join(', ')})`);
-  } catch {
-    log(`.. workspace: no ${CONFIG_NAME} here — run \`gw init\` in the dir that holds your repos`);
-  }
-
-  if (missingRequired) { die('doctor: missing required tools above.'); }
-  log('doctor: all required tools present.');
-  emit('NONE');
 }
 
 // ── setup ────────────────────────────────────────────────────────────────────
@@ -1369,7 +1218,12 @@ function installClaudeGuard(): void {
   log(`installed write guard (canonical checkouts read-only) -> ${file}`);
 }
 
-async function cmdSetup(): Promise<void> {
+// The landing workflows gw installs as Claude slash commands and Codex/agy skills, and
+// the ones it used to install: setup removes those so a retired name stops working.
+const COMMANDS = ['done.md', 'df.md', 'abort.md', 'ready.md', 'gw-sessions.md'];
+const RETIRED_COMMANDS = ['donedone'];
+
+function installCommands(): void {
   const srcDir = path.join(GW_HOME, 'commands');
   const dstDir = path.join(os.homedir(), '.claude', 'commands');
   const skillRoots = AGENT_TABLE.filter((a) => a.skillsRoot).map((a) => a.skillsRoot!());
@@ -1379,10 +1233,10 @@ async function cmdSetup(): Promise<void> {
   // The workspace is NOT baked in: the commands unset GW_ROOT and let gw discover the
   // workspace from the worktree they run in, so one install serves every workspace.
   const gwTs = fileURLToPath(import.meta.url);
-  for (const f of ['done.md', 'df.md', 'abort.md', 'donedone.md', 'gw-sessions.md']) {
+  for (const f of COMMANDS) {
     const src = path.join(srcDir, f);
     if (!fs.existsSync(src)) { log(`MISSING command source ${src}`); continue; }
-    const body = fs.readFileSync(src, 'utf-8').replaceAll('__GW_ROOT__', REPO_ROOT).replaceAll('__GW_TS__', gwTs).replaceAll('__GW_TSX__', tsxCmd());
+    const body = fs.readFileSync(src, 'utf-8').replaceAll('__GW_TS__', gwTs).replaceAll('__GW_TSX__', tsxCmd());
     fs.writeFileSync(path.join(dstDir, f), body);
     log(`installed /${f.replace('.md', '')} -> ~/.claude/commands/${f}`);
 
@@ -1402,17 +1256,197 @@ async function cmdSetup(): Promise<void> {
       log(`installed $${skillName} -> ${path.join(skillDir, 'SKILL.md')}`);
     }
   }
+  // Only files gw wrote (they call gw.ts by path) are removed; a user's own is kept.
+  for (const short of RETIRED_COMMANDS) {
+    const targets = [path.join(dstDir, `${short}.md`), ...skillRoots.map((r) => path.join(r, `gw-${short}`, 'SKILL.md'))];
+    for (const t of targets) {
+      let body = '';
+      try { body = fs.readFileSync(t, 'utf-8'); } catch { continue; }
+      if (!body.includes('gw.ts')) continue;
+      fs.rmSync(path.basename(t) === 'SKILL.md' ? path.dirname(t) : t, { recursive: true, force: true });
+      log(`removed retired ${t}`);
+    }
+  }
+}
+
+// The tools gw uses, reported ok / !! . Returns whether a REQUIRED one is missing.
+async function checkTools(): Promise<boolean> {
+  const tick = (ok: boolean) => (ok ? 'ok ' : '!! ');
+  let missingRequired = false;
+  const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
+  if (nodeMajor < 18) missingRequired = true;
+  log(`${tick(nodeMajor >= 18)}node ${process.versions.node}${nodeMajor >= 18 ? '' : ': gw needs node >= 18'}`);
+  // gw.sh prefers the local tsx; npx is a slow fallback. A missing local tsx means
+  // `npm install` wasn't run here.
+  const tsxOk = fs.existsSync(path.join(GW_HOME, 'node_modules', '.bin', 'tsx'));
+  if (!tsxOk) missingRequired = true;
+  log(`${tick(tsxOk)}tsx (local)${tsxOk ? '' : `: run 'npm install' in ${GW_HOME}`}`);
+  const tools: Array<[string, boolean, string]> = [
+    ['git', true, 'required for everything'],
+    ['gh', false, 'only for --pr and `gw setup --repo`'],
+    ...AGENT_TABLE.map((a): [string, boolean, string] => [a.binary, false, a.doctorNote]),
+  ];
+  for (const [bin, required, note] of tools) {
+    const found = (await run('bash', ['-lc', `command -v ${bin}`])).code === 0;
+    if (required && !found) missingRequired = true;
+    log(`${tick(found || !required)}${pad(bin, 8)}${found ? '' : ` missing: ${note}`}`);
+  }
+  // gw.sh exports GW_HOME when sourced; agent shells that rebuild `gw` from a snapshot
+  // (Claude Code) depend on it. Unset here = an old gw.sh was sourced, or a stale shell.
+  log(process.env.GW_HOME
+    ? `ok GW_HOME=${process.env.GW_HOME}`
+    : `.. GW_HOME not exported: agent shells (e.g. Claude Code) may fail to find gw; open a new shell (and restart the agent)`);
+  // Herdr is optional: only `gw start --herdr` (or "herdr": true) needs it.
+  if (inHerdr()) {
+    const herdrOk = (await run('bash', ['-lc', 'command -v herdr'])).code === 0;
+    log(`${tick(herdrOk)}herdr: inside workspace ${process.env.HERDR_WORKSPACE_ID}${herdrOk ? '; gw start --herdr available' : ', but the herdr CLI is not on PATH'}`);
+  } else {
+    log('.. herdr: not inside Herdr (gw start --herdr needs a Herdr pane)');
+  }
+  return missingRequired;
+}
+
+// Wire `gw` into the shell rc, once. Returns what it did, for the log.
+function wireShell(rcFlag: string): void {
+  const line = sourceLine();
+  const rc = rcFlag ? path.resolve(rcFlag) : defaultRc();
+  const already = rcFilesSourcing();
+  if (already.length && (!rcFlag || already.includes(rc))) { log(`ok shell: gw.sh sourced from ${already.join(', ')}`); return; }
+  try {
+    fs.appendFileSync(rc, `\n# gw (Grove Workspace)\n${line}\n`);
+    log(`shell: added to ${rc}:  ${line}  (open a new shell, or: source ${rc})`);
+  } catch (e) {
+    log(`!! could not write ${rc}: ${e instanceof Error ? e.message : String(e)}\n    add this line to your shell rc by hand:\n  ${line}`);
+  }
+}
+
+// Make a workspace in `root`: clone any --repo, detect the repos beside each other,
+// write gw.config.json. Returns false (and says why) when there is nothing to make.
+async function scaffoldWorkspace(root: string, flags: Flags): Promise<boolean> {
+  for (const spec of flags.repoFlags) {
+    const name = spec.split('/').pop() || spec;
+    const dest = path.join(root, name);
+    if (fs.existsSync(dest)) { log(`${name} already present, skipping clone`); continue; }
+    log(`cloning ${spec} -> ${name} ...`);
+    const c = await run('gh', ['repo', 'clone', spec, dest], { onStdout: (s) => process.stderr.write(s) });
+    if (c.code !== 0) die(`clone failed for ${spec}: ${c.stderr.trim().split('\n').pop()}`);
+  }
+  const entries = fs.readdirSync(root, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && e.name !== '.worktrees' && !e.name.startsWith('.'))
+    .filter((e) => fs.existsSync(path.join(root, e.name, '.git')))
+    .map((e) => path.join(root, e.name))
+    .sort();
+  if (!entries.length) { log(`.. no ${CONFIG_NAME} here and no git repos under ${root}: this is not a workspace. Run gw setup in the folder that holds your repos (or pass --repo owner/name) to make one.`); return false; }
+  // Making a workspace is the one thing setup does that a person may not expect, so
+  // it asks first (an agent passes --yes, or --repo, which says it outright).
+  const names = entries.map((e) => path.basename(e)).join(', ');
+  if (!flags.yes && !flags.repoFlags.length) {
+    if (!process.stdin.isTTY) { log(`.. no ${CONFIG_NAME} here. To make a gw workspace of ${names}, re-run: gw setup --yes`); return false; }
+    if (!(await confirm(`make a gw workspace in ${root} with ${names}? [y/N] `))) { log('no workspace made.'); return false; }
+  }
+  const repos = [];
+  for (const dir of entries) { const r = await detectRepo(root, dir); repos.push(r); log(`detected ${r.key} (${r.slug || 'no remote'}, base ${r.base}, gate ${r.gate ? r.gate.join(' ') : 'none'})`); }
+  // No `agents` override: loadWorkspace() merges every DEFAULT_AGENTS entry in as the
+  // baseline, so a scaffolded copy would only go stale. `agents.<key>` customizes one later.
+  const config: RawConfig = { base: 'main', launcher: DEFAULT_LAUNCHER, namer: DEFAULT_NAMER, defaultAgent: 'claude', brandColor: DEFAULT_BRAND, repos };
+  fs.writeFileSync(path.join(root, CONFIG_NAME), JSON.stringify(config, null, 2) + '\n');
+  log(`wrote ${path.join(root, CONFIG_NAME)} (gates are best guesses: check them)`);
+  return true;
+}
+
+// `gw setup`: everything that makes gw work on this machine and in this workspace,
+// safe to run again any time: checks the tools, wires the shell rc, makes the
+// workspace if there is none (asking first), installs the slash commands and skills,
+// the guidance block and the write guard. --check only reports and changes nothing.
+async function cmdSetup(flags: Flags): Promise<void> {
+  const missing = await checkTools();
+  const root = process.env.GW_ROOT ? path.resolve(process.env.GW_ROOT) : process.cwd();
+  let w: Workspace | null = null;
+  try { w = loadWorkspace(root); } catch { /* none here */ }
+  if (flags.check) {
+    const sourced = rcFilesSourcing();
+    log(sourced.length ? `ok shell: gw.sh sourced from ${sourced.join(', ')}` : `!! shell: gw.sh not sourced in any rc; gw setup adds: ${sourceLine()}`);
+    log(w ? `ok workspace: ${w.root} (${w.repoKeys.length} repo(s): ${w.repoKeys.join(', ')})` : `.. workspace: no ${CONFIG_NAME} here`);
+    if (missing) die('setup --check: missing required tools above.');
+    emit('NONE');
+    return;
+  }
+  if (missing) die('setup: missing required tools above; install them and re-run.');
+  wireShell(flags.rc);
+  installCommands();
+  if (!w || flags.force) {
+    const at = w?.root ?? root;
+    if (!(await scaffoldWorkspace(at, flags))) { emit('NONE'); return; }
+    w = loadWorkspace(at);
+  }
+  bind(w);
   installAgentGuidance();
   installClaudeGuard();
   for (const k of REPO_KEYS) log(`${fs.existsSync(path.join(REPOS[k].dir, '.git')) ? 'ok' : '!!'}  ${k} repo at ${REPOS[k].dir}`);
-  for (const bin of ['git', 'gh', ...AGENT_TABLE.map((a) => a.binary), 'node']) log(`${(await run('bash', ['-lc', `command -v ${bin}`])).code === 0 ? 'ok' : '!!'}  ${bin}`);
-  log(rcFilesSourcing().length ? `shell: gw.sh already sourced (gw doctor to verify).` : `enable the gw command:  gw install   (adds '${sourceLine()}' to your shell rc)`);
+  log(`ok workspace: ${REPO_ROOT}. Next: gw start`);
+  emit('NONE');
 }
-
 async function ghHandle(dir: string): Promise<string> {
   const email = await gitOut(dir, ['config', 'user.email']);
   if (email.includes('@')) return slugify(email.split('@')[0]) || 'dev';
   return slugify(await gitOut(dir, ['config', 'user.name'])) || 'dev';
+}
+
+// ── run: take a turn on this machine ────────────────────────────────────────
+
+const RUN_USAGE = 'usage: gw run [--alone|--shared] [--use <name>]... [--why <text>] -- <command> [args...]';
+const RESOURCE = /^[A-Za-z0-9][A-Za-z0-9:._/-]{0,79}$/;
+
+// `gw run [--alone|--shared] [--use <name>] [--why <text>] -- <cmd>`: wait for a turn in
+// this machine's queue (lib/turns.ts), run the command, give the turn up when it ends.
+// The job runs in its own process group when stdin is not a terminal (an agent's or a
+// script's job), so the turn stays held while any of it runs, even if gw itself is
+// killed; from a terminal it stays in the foreground group so it can read the keyboard.
+// Exit code: the command's (128+n for a signal), 127 when it could not be started.
+async function cmdRun(argv: string[]): Promise<void> {
+  const dd = argv.indexOf('--');
+  if (dd < 0 || dd === argv.length - 1) die(`${RUN_USAGE}\n(the command goes after --)`);
+  const opts = argv.slice(0, dd), cmd = argv.slice(dd + 1);
+  let mode: TurnMode | null = null;
+  const uses: string[] = [];
+  let why = '';
+  for (let i = 0; i < opts.length; i++) {
+    const a = opts[i];
+    if (a === '--alone' || a === '--shared') {
+      const m: TurnMode = a === '--alone' ? 'alone' : 'shared';
+      if (mode && mode !== m) die('--alone and --shared contradict each other.');
+      mode = m;
+    } else if (a === '--use') {
+      const v = opts[++i] ?? '';
+      if (!RESOURCE.test(v)) die(`--use needs a resource name (letters, digits, : . _ / -), got "${v}".\n${RUN_USAGE}`);
+      uses.push(v);
+    } else if (a === '--why') why = opts[++i] ?? '';
+    else if (a === '-h' || a === '--help') { console.log(HELP); return; }
+    else die(`unknown flag for gw run: ${a}\n${RUN_USAGE}`);
+  }
+  const want = mode ?? 'shared';
+  const held = await acquire({ mode: want, uses, why: why.slice(0, 200), cmd: cmd.join(' ').slice(0, 300) }, (blocking) =>
+    log(`waiting for a turn on this machine (${[want, ...uses].join(', ')}), behind:\n    ${blocking.join('\n    ')}`));
+  if (held.waitedMs >= 1000) log(`turn #${held.turn.id} started after ${fmtMs(held.waitedMs)}`);
+  const ownGroup = !process.stdin.isTTY;
+  const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', detached: ownGroup, env: { ...process.env, GW_TURN: held.turn.id } });
+  // Pass signals on: to the job's own group, or (in a terminal's foreground group,
+  // where Ctrl-C already reached the job) only the ones the terminal didn't send.
+  // gw itself stays up so it gives the turn up only once the job has ended.
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+    process.on(sig, () => {
+      if (!ownGroup && sig === 'SIGINT') return;
+      try { if (ownGroup && child.pid) process.kill(-child.pid, sig); else child.kill(sig); } catch { /* already gone */ }
+    });
+  }
+  const code = await new Promise<number>((resolve) => {
+    child.on('spawn', () => { if (!held.nested && child.pid) recordJob(held.turn, child.pid, ownGroup); });
+    child.on('error', (e) => { log(`could not run ${cmd[0]}: ${e.message}`); resolve(127); });
+    child.on('exit', (c, sig) => resolve(c ?? (sig ? 128 + (os.constants.signals[sig] ?? 0) : 1)));
+  });
+  if (!held.nested) release(held.turn);
+  emit('NONE');
+  process.exit(code);
 }
 
 // ── status: one glance at every repo + worktree ──────────────────────────────
@@ -1434,10 +1468,37 @@ async function worktreeStatus(wt: string): Promise<WtStatus> {
 
 const pad = (s: string, n: number): string => s.length >= n ? s : s + ' '.repeat(n - s.length);
 
-async function cmdStatus(flags: Flags): Promise<void> {
-  const sessions = listSessions(WORKTREES_DIR);
-  // Cheap: only farms whose canonical install changed since they were linked.
-  for (const id of sessions) logRelink(id, relinkSession(WORKTREES_DIR, id, REPO_KEYS, { onlyStale: true }));
+// The size block `status` carries per session: per repo and in total.
+async function sizeOf(session: string): Promise<{ repos: RepoSize[]; total: { files: number; added: number; deleted: number }; tests: boolean }> {
+  const repos = await sessionSize(session);
+  const total = { files: 0, added: 0, deleted: 0 };
+  for (const r of repos) { total.files += r.files; total.added += r.added; total.deleted += r.deleted; }
+  return { repos, total, tests: repos.some((r) => r.tests) };
+}
+
+function printTurns(turns: TurnView[]): void {
+  console.log('\nThis machine:');
+  if (!turns.length) { console.log('  no turns running or waiting'); return; }
+  for (const t of turns) console.log(`  ${turnLine(t)}`);
+}
+
+// `gw status [WT-id] [--json]`: every session (or the one named) with its repos, size
+// and Herdr tab, and this machine's queue of turns. Outside a workspace: the queue only.
+async function cmdStatus(flags: Flags, inWorkspace: boolean): Promise<void> {
+  const turns = await listTurns();
+  if (!inWorkspace) {
+    if (flags.session) die(`no ${CONFIG_NAME} here, so no session ${flags.session}: run it inside the workspace.`);
+    if (flags.json) console.log(JSON.stringify({ root: null, turns, sessions: [] }, null, 2));
+    else printTurns(turns);
+    emit('NONE');
+    return;
+  }
+  const all = listSessions(WORKTREES_DIR);
+  if (flags.session && !all.includes(flags.session)) die(`no session ${flags.session}`);
+  const sessions = flags.session ? [flags.session] : all;
+  // Cheap: only farms whose canonical install changed since they were linked. A session
+  // asked for by name is relinked in full.
+  for (const id of sessions) logRelink(id, relinkSession(WORKTREES_DIR, id, REPO_KEYS, { onlyStale: !flags.session }));
   if (flags.json) {
     const nowSec = Math.floor(Date.now() / 1000);
     const out = [];
@@ -1455,18 +1516,20 @@ async function cmdStatus(flags: Flags): Promise<void> {
       out.push({
         id, dir: sessionDir(WORKTREES_DIR, id), branch: `gw/${id}`, ...readSessionAgent(id), herdr: readSessionHerdr(id),
         hasUnlandedWork: unlanded.length > 0, unlanded, startedAt: act.start, lastActivityAt: act.last,
-        idleSeconds: act.last === null ? null : nowSec - act.last, repos,
+        idleSeconds: act.last === null ? null : nowSec - act.last, repos, size: await sizeOf(id),
       });
     }
-    console.log(JSON.stringify({ root: REPO_ROOT, sessions: out }, null, 2));
+    console.log(JSON.stringify({ root: REPO_ROOT, turns, sessions: out }, null, 2));
     emit('NONE');
     return;
   }
-  if (!sessions.length) { console.log('\nNo active gw sessions. `gw start` to begin one.'); emit('NONE'); return; }
+  if (!sessions.length) console.log('\nNo active gw sessions. `gw start` to begin one.');
   let dirty = 0;
   for (const session of sessions) {
     const herdr = readSessionHerdr(session);
-    console.log(`\n${session}${herdr ? `  (herdr tab ${herdr.tab}, pane ${herdr.pane}${herdr.open === false ? ', closed' : ''})` : ''}`);
+    const size = await sizeOf(session);
+    const sizeNote = size.total.files ? `  ${size.total.files} file(s), +${size.total.added} -${size.total.deleted}${size.tests ? ', tests' : ''}` : '';
+    console.log(`\n${session}${sizeNote}${herdr ? `  (herdr tab ${herdr.tab}, pane ${herdr.pane}${herdr.open === false ? ', closed' : ''})` : ''}`);
     for (const repo of REPO_KEYS) {
       const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
       if (!fs.existsSync(path.join(wt, '.git'))) continue;
@@ -1476,16 +1539,21 @@ async function cmdStatus(flags: Flags): Promise<void> {
       if (s.uncommitted) notes.push(`${s.uncommitted} uncommitted`);
       if (s.untracked) notes.push(`${s.untracked} untracked`);
       if (s.ahead) notes.push(`${s.ahead} unpushed`);
+      const r = size.repos.find((x) => x.repo === repo);
+      if (r) notes.push(`${r.files} file(s) +${r.added} -${r.deleted} in ${r.areas.join(',')}`);
       console.log(`  ${s.uncommitted === 0 && s.ahead === 0 ? 'ok ' : '!! '}${pad(repo, 12)} ${pad(s.branch, 26)} ${notes.join(', ') || 'clean'}`);
     }
   }
-  console.log(dirty === 0
-    ? '\nAll sessions clean (committed or empty). (untracked-only entries are fine.)'
-    : `\n${dirty} worktree(s) have uncommitted or unpushed work — see the !! lines above.`);
+  if (sessions.length) {
+    console.log(dirty === 0
+      ? '\nAll sessions clean (committed or empty). (untracked-only entries are fine.)'
+      : `\n${dirty} worktree(s) have uncommitted or unpushed work: see the !! lines above.`);
+  }
+  printTurns(turns);
   emit('NONE');
 }
 
-// ── ready: the "done-done" check ─────────────────────────────────────────────
+// ── ready: safe to deploy? ─────────────────────────────────────────────────
 
 /** When a session started and when anything last happened in it, as unix timestamps
  *  (seconds), across its repo worktrees. Start = the OLDEST branch-reflog entry
@@ -1537,6 +1605,19 @@ async function sessionUnlanded(session: string): Promise<string[]> {
   return unlanded;
 }
 
+/** Whether `ready` may remove a session with nothing to land: idle for READY_PRUNE_SEC
+ *  (2 days), its Herdr tab not known to be open, and not the folder gw runs in. */
+const READY_PRUNE_SEC = 2 * 86400;
+async function removableIdle(session: string, last: number | null, nowSec: number): Promise<boolean> {
+  if (last !== null && nowSec - last < READY_PRUNE_SEC) return false;
+  if (readSessionHerdr(session)?.open === true) return false;
+  let dir = sessionDir(WORKTREES_DIR, session);
+  try { dir = fs.realpathSync(dir); } catch { /* gone */ }
+  const cwd = (() => { try { return fs.realpathSync(process.cwd()); } catch { return ''; } })();
+  if (cwd === dir || cwd.startsWith(dir + path.sep)) return false;
+  return true;
+}
+
 async function cmdReady(flags: Flags): Promise<void> {
   const problems: string[] = [];
   const nowSec = Math.floor(Date.now() / 1000);
@@ -1548,6 +1629,7 @@ async function cmdReady(flags: Flags): Promise<void> {
     sessions: [] as Array<{ id: string; unlanded: string[]; blocking: boolean; startedAt: number | null; lastActivityAt: number | null }>,
     repos: [] as Array<{ key: string; dir: string; base: string; branch: string; notes: string[]; blocking: boolean }>,
     warnings: [] as string[], problems,
+    removed: [] as string[],
   };
 
   const sessions = listSessions(WORKTREES_DIR);
@@ -1559,8 +1641,12 @@ async function cmdReady(flags: Flags): Promise<void> {
     if (unlanded.length) {
       say(`!! ${session} — ${unlanded.join('; ')}${age}`);
       problems.push(`${session} has unlanded work — finish it (gw start ${session}, then /done) or discard it (gw abort ${session}).`);
+    } else if (await removableIdle(session, act.last, nowSec)) {
+      await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`);
+      report.removed.push(session);
+      say(`ok ${session}: nothing to land and idle${age}: removed`);
     } else {
-      say(`ok ${session} — open but unchanged${age}; idle, not blocking — gw abort ${session} (or gw prune) to tidy up`);
+      say(`ok ${session}: open but unchanged${age}; not blocking. gw abort ${session} to tidy up`);
     }
   }
   if (!sessions.length) say('ok no open gw sessions');
@@ -1612,48 +1698,12 @@ async function cmdReady(flags: Flags): Promise<void> {
   report.ready = problems.length === 0;
   if (flags.json) console.log(JSON.stringify(report, null, 2));
   if (problems.length) {
-    say('\nNOT done-done:');
+    say('\nNOT ready:');
     for (const p of problems) say(`  - ${p}`);
     emit('NONE');
     process.exit(1);
   }
   say(`\nREADY — nothing unlanded; ${REPO_KEYS.join(', ')} are exactly origin/<base>.`);
-  emit('NONE');
-}
-
-// ── prune: remove fully-landed, idle sessions ────────────────────────────────
-
-/** "2d" / "12h" / "30m" / "90s" → seconds. Bare number = seconds. NaN-safe → 0. */
-function parseDuration(s: string): number {
-  if (!s) return 0;
-  const m = /^(\d+)\s*([smhd]?)$/i.exec(s.trim());
-  if (!m) return 0;
-  const n = parseInt(m[1], 10);
-  return n * ({ s: 1, m: 60, h: 3600, d: 86400 }[m[2].toLowerCase()] ?? 1);
-}
-
-async function cmdPrune(flags: Flags): Promise<void> {
-  const minAge = parseDuration(flags.olderThan);
-  const nowSec = Math.floor(Date.now() / 1000);
-  const sessions = listSessions(WORKTREES_DIR);
-  if (!sessions.length) { console.log('No gw sessions.'); emit('NONE'); return; }
-
-  const removable: string[] = [];
-  for (const session of sessions) {
-    const unlanded = await sessionUnlanded(session);
-    const { start, last } = await sessionActivity(session);
-    const age = activityLabel(start, last, nowSec);
-    if (unlanded.length) { console.log(`keep ${session} — has unlanded work: ${unlanded.join('; ')}${age}`); continue; }
-    const ageSec = last === null ? Infinity : nowSec - last;
-    if (ageSec < minAge) { console.log(`keep ${session} — landed/idle but too recent${age}`); continue; }
-    removable.push(session);
-    console.log(`${flags.dryRun ? 'would remove' : 'remove'} ${session} — landed/idle${age}`);
-  }
-
-  if (!removable.length) { console.log('\nNothing to prune.'); emit('NONE'); return; }
-  if (flags.dryRun) { console.log(`\n${removable.length} session(s) would be pruned (dry run).`); emit('NONE'); return; }
-  if (!flags.yes && !(await confirm(`\nprune ${removable.length} idle session(s)? [y/N] `))) { console.log('kept.'); emit('NONE'); return; }
-  for (const session of removable) { await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`); console.log(`pruned ${session}`); }
   emit('NONE');
 }
 
@@ -1698,86 +1748,31 @@ async function detectRepo(root: string, dir: string): Promise<RawConfig['repos']
   return out;
 }
 
-async function cmdInit(flags: Flags): Promise<void> {
-  const root = process.env.GW_ROOT ? path.resolve(process.env.GW_ROOT) : process.cwd();
-  const configPath = path.join(root, CONFIG_NAME);
-  if (fs.existsSync(configPath) && !flags.force) die(`${configPath} already exists. Edit it, or re-run with --force to regenerate.`);
-
-  // Clone any repos named with --repo owner/name (skips ones already present).
-  for (const spec of flags.repoFlags) {
-    const name = spec.split('/').pop() || spec;
-    const dest = path.join(root, name);
-    if (fs.existsSync(dest)) { log(`${name} already present — skipping clone`); continue; }
-    log(`cloning ${spec} -> ${name} ...`);
-    const c = await run('gh', ['repo', 'clone', spec, dest], { onStdout: (s) => process.stderr.write(s) });
-    if (c.code !== 0) die(`clone failed for ${spec}: ${c.stderr.trim().split('\n').pop()}`);
-  }
-
-  // Discover sibling git checkouts directly under root (skip the worktrees dir).
-  const entries = fs.readdirSync(root, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && e.name !== '.worktrees' && !e.name.startsWith('.'))
-    .filter((e) => fs.existsSync(path.join(root, e.name, '.git')))
-    .map((e) => path.join(root, e.name))
-    .sort();
-  if (!entries.length) die(`no git repos found under ${root}. Clone them here first (or pass --repo owner/name), then re-run gw init.`);
-
-  const repos = [];
-  for (const dir of entries) { const r = await detectRepo(root, dir); repos.push(r); log(`detected ${r.key} (${r.slug || 'no remote'}, base ${r.base}, gate ${r.gate ? r.gate.join(' ') : 'none'})`); }
-
-  // No `agents` override here: loadWorkspace() already merges every
-  // DEFAULT_AGENTS entry (claude, codex, agy - see config.ts) in as the
-  // baseline, so a scaffolded config that hand-restated one agent's presets
-  // (this used to duplicate codex's models/launcher verbatim) would only
-  // ever go stale relative to that one real source of truth. Nothing to
-  // override by default; `gw.config.json agents.<key>` stays the documented
-  // way to customize one later.
-  const config: RawConfig = {
-    base: 'main',
-    launcher: DEFAULT_LAUNCHER,
-    namer: DEFAULT_NAMER,
-    defaultAgent: 'claude',
-    brandColor: DEFAULT_BRAND,
-    repos,
-  };
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
-  log(`wrote ${configPath}`);
-
-  // Bind the fresh config and install agent commands/skills.
-  bind(loadWorkspace(root));
-  await cmdSetup();
-
-  log('');
-  log('next:');
-  log(`  1. review ${CONFIG_NAME} (gates are best-guesses — fix any that are wrong)`);
-  log(`  2. enable the gw command:  gw install   (or add by hand: ${sourceLine()})`);
-  log(`  3. open a new shell, \`gw doctor\` to verify, then \`gw start\` from ${root}`);
-}
-
 // ── flags + dispatch ─────────────────────────────────────────────────────────
 
 interface Flags {
-  dryRun: boolean; noCheck: boolean; noLock: boolean; noSync: boolean; quick: boolean; full: boolean; pr: boolean; inClaude: boolean; yes: boolean;
-  echoPrompt: boolean; simulatePushReject: boolean; force: boolean; print: boolean;
+  dryRun: boolean; noCheck: boolean; check: boolean; noSync: boolean; quick: boolean; full: boolean; pr: boolean; inClaude: boolean; yes: boolean;
+  echoPrompt: boolean; simulatePushReject: boolean; force: boolean;
   noContinue: boolean; new: boolean; show: boolean; help: boolean; noLaunch: boolean; json: boolean;
-  herdr: boolean; noHerdr: boolean; all: boolean;
+  herdr: boolean; noHerdr: boolean;
   prompt: string | null; name: string;
-  message: string; session: string; olderThan: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
+  message: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
   unknown: string[];
 }
 function parseFlags(argv: string[]): Flags {
   const f: Flags = {
-    dryRun: false, noCheck: false, noLock: false, noSync: false, quick: false, full: false, pr: false, inClaude: false, yes: false,
-    echoPrompt: false, simulatePushReject: false, force: false, print: false,
+    dryRun: false, noCheck: false, check: false, noSync: false, quick: false, full: false, pr: false, inClaude: false, yes: false,
+    echoPrompt: false, simulatePushReject: false, force: false,
     noContinue: false, new: false, show: false, help: false, noLaunch: false, json: false,
-    herdr: false, noHerdr: false, all: false,
+    herdr: false, noHerdr: false,
     prompt: null, name: '',
-    message: '', session: '', olderThan: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', unknown: [],
+    message: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', unknown: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') f.dryRun = true;
     else if (a === '--no-check') f.noCheck = true;
-    else if (a === '--no-lock') f.noLock = true;
+    else if (a === '--check') f.check = true;
     else if (a === '--no-sync') f.noSync = true;
     else if (a === '--quick') f.quick = true;
     else if (a === '--full') f.full = true;
@@ -1792,14 +1787,11 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--json') f.json = true;
     else if (a === '--herdr') f.herdr = true;
     else if (a === '--no-herdr') f.noHerdr = true;
-    else if (a === '--all') f.all = true;
     else if (a === '--prompt') f.prompt = argv[++i] ?? '';
     else if (a === '--name') f.name = argv[++i] ?? '';
     else if (a === '--echo-prompt') f.echoPrompt = true;
     else if (a === '--simulate-push-reject') f.simulatePushReject = true;
-    else if (a === '--print') f.print = true;
     else if (a === '--rc') f.rc = argv[++i] ?? '';
-    else if (a === '--older-than') f.olderThan = argv[++i] ?? '';
     else if (a === '--repo') f.repoFlags.push(argv[++i] ?? '');
     else if (a === '--agent') f.agent = argv[++i] ?? '';
     else if (a === '--model') f.model = argv[++i] ?? '';
@@ -1814,9 +1806,13 @@ function parseFlags(argv: string[]): Flags {
 
 const HELP = `gw — Grove Workspace
 
-  gw install [--rc <file>] [--print]          wire the gw command into your shell rc
-  gw doctor                                   check tools + shell wiring (run this first)
-  gw init [--repo owner/name ...] [--force]   scaffold config + agent commands/skills
+  gw setup [--check] [--yes] [--force]        make gw work here: check the tools, wire the
+           [--repo owner/name ...] [--rc f]   shell rc, make the workspace if there is none
+                                              (asks first; --yes for scripts, --repo clones
+                                              repos into it, --force remakes the config),
+                                              install the slash commands, skills, guidance
+                                              block and write guard. Safe to re-run.
+                                              --check only reports and changes nothing.
   gw start [WT-id] [--no-continue] [--new]    branch every repo, choose + launch an agent
            [--agent claude|codex|grok]
            [--model id] [--effort level]
@@ -1836,11 +1832,11 @@ const HELP = `gw — Grove Workspace
                                               --json, the record plus its herdr ids.
                                               "herdr": true in config makes it the default
                                               inside Herdr; --no-herdr launches here)
-  gw done [--pr] [--no-check] [--no-lock]     merge origin/<base> in, gate, then
-          [--no-sync] [--quick|--full]        squash-merge each changed repo
-          [-m msg]                            (one gate at a time per workspace, or
-                                              per repo with "gateLock": "repo";
-                                              --no-lock runs concurrently anyway;
+  gw done [--pr] [--no-check] [--no-sync]     merge origin/<base> in, gate, then
+          [--quick|--full] [-m msg]           squash-merge each changed repo
+                                              (the gate takes a shared turn on this
+                                              machine, holding the workspace's gate, or
+                                              its repo's with "gateLock": "repo";
                                               --no-sync skips the pre-gate merge;
                                               --quick runs each repo's lighter,
                                               diff-scoped gateQuick; --full forces
@@ -1852,43 +1848,46 @@ const HELP = `gw — Grove Workspace
   gw abort [WT-id] [--yes]                    discard a session's work (shows what's
                                               unlanded first; refuses unlanded work
                                               in agent mode without --yes)
-  gw status [--json]                          cross-repo + worktree status
-  gw ready [--json]                           done-done check (safe to deploy?)
-  gw size [WT-id] [--json]                    how big a session's change is: files, lines, areas, tests
-  gw prune [--older-than 2d] [--dry-run]      remove landed, idle sessions
-  gw relink [WT-id|--all]                     re-sync worktree node_modules links with
-                                              the canonical install (run after npm
-                                              install in a canonical checkout; done,
-                                              start and status do it automatically)
-  gw setup                                    (re)install Claude commands + Codex skills,
-                                              refresh gw guidance in CLAUDE.md/AGENTS.md
+  gw status [WT-id] [--json]                  every session (or one): repos, size, tab;
+                                              and this machine's turns. Works anywhere
+                                              (outside a workspace: the turns only)
+  gw ready [--json]                           safe to deploy? Nothing unlanded, every
+                                              checkout exactly origin/<base>. Removes
+                                              sessions with nothing to land, idle 2 days
+  gw run [--alone|--shared] [--use name]...   wait for a turn on this machine, run the
+         [--why text] -- <command> [args]     command, give the turn up when it ends.
+                                              --alone: nothing else queued runs beside it
+                                              (timing runs); --shared (default): beside
+                                              other shared turns (builds). --use name:
+                                              also needs that resource to itself (card).
 
 Config: ${CONFIG_NAME} at the workspace root (GW_ROOT overrides discovery).`;
 
 const [, , sub, ...rest] = process.argv;
-const flags = parseFlags(rest);
 (async () => {
+  // `gw run`'s own flags end at `--`; everything after is the job's, never parsed here.
+  if (sub === 'run') return cmdRun(rest);
+  const flags = parseFlags(rest);
   if (sub === undefined || sub === '--help' || sub === '-h' || sub === 'help') { console.log(HELP); return; }
   // `gw <sub> --help` prints usage and does NOTHING ELSE — never falls through to the
   // command (a stray `gw start --help` used to create a whole session). Unknown flags are
   // a hard error rather than being silently ignored on a session-mutating command.
   if (flags.help) { console.log(HELP); return; }
   if (flags.unknown.length) die(`unknown flag${flags.unknown.length > 1 ? 's' : ''}: ${flags.unknown.join(', ')}\n\n${HELP}`);
-  if (sub === 'init') return cmdInit(flags);
-  if (sub === 'install') return cmdInstall(flags);   // no workspace needed — wires the shell
-  if (sub === 'doctor') return cmdDoctor();           // no workspace needed — checks the env
+  if (sub === 'setup') return cmdSetup(flags);         // no workspace needed: may make one
+  if (sub === 'status') {                              // outside a workspace: the turns only
+    let w: Workspace | null = null;
+    try { w = loadWorkspace(); } catch { /* none */ }
+    if (w) bind(w);
+    return cmdStatus(flags, !!w);
+  }
 
   bind(loadWorkspace());
   switch (sub) {
     case 'start': return cmdStart(flags);
     case 'done': return cmdDone(flags);
     case 'abort': return cmdAbort(flags);
-    case 'status': return cmdStatus(flags);
     case 'ready': return cmdReady(flags);
-    case 'size': return cmdSize(flags);
-    case 'prune': return cmdPrune(flags);
-    case 'relink': return cmdRelink(flags);
-    case 'setup': return cmdSetup();
-    default: die(`unknown subcommand "${sub}". use: install | doctor | init | start | done | abort | status | ready | size | prune | relink | setup`);
+    default: die(`unknown subcommand "${sub}". use: setup | start | done | abort | status | ready | run`);
   }
 })().catch((e) => die(e instanceof Error ? e.message : String(e)));

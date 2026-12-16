@@ -16,8 +16,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { makeFixture, gw, git, sh, startSession, cleanupFixtures, writeConfig } from './fixture.js';
-import { parseId, slugify, toolchainArgv, findOnPath, globToRegExp, matchingFiles, withGateLock } from '../src/lib/worktrees.js';
+import { makeFixture, gw, git, sh, startSession, cleanupFixtures, writeConfig, GW_TS } from './fixture.js';
+import { parseId, slugify, toolchainArgv, findOnPath, globToRegExp, matchingFiles } from '../src/lib/worktrees.js';
+import { conflicts, covers } from '../src/lib/turns.js';
 
 after(cleanupFixtures);
 
@@ -311,12 +312,12 @@ test('quick tier: gateQuickDefault runs gateQuick with GW_CHANGED_FILES; --full 
   assert.ok(fs.existsSync(path.join(fx.root, 'full')), '--full must force the full gate');
 });
 
-test('gateLock "repo": gates of different repos run side by side, each under its own repo lock', async () => {
+test('gateLock "repo": gates of different repos run side by side, each holding its own repo resource', async () => {
   // a's gate passes only once b's gate has run, so it fails if b's gate had to wait for it.
   const fx = makeFixture({
     repos: {
-      a: { gate: ['bash', '-c', '[ -d "$GW_MARK_DIR/.worktrees/gw-gate-a.lock" ] || exit 3; touch "$GW_MARK_DIR/a-in"; for i in $(seq 150); do [ -e "$GW_MARK_DIR/b-ran" ] && exit 0; sleep 0.2; done; exit 1'] },
-      b: { gate: ['bash', '-c', '[ -d "$GW_MARK_DIR/.worktrees/gw-gate-b.lock" ] || exit 3; [ -d "$GW_MARK_DIR/.worktrees/gw-gate.lock" ] && exit 4; touch "$GW_MARK_DIR/b-ran"'] },
+      a: { gate: ['bash', '-c', 'grep -q \'"gate:[^"/]*/a"\' "$GW_TURNS_DIR/$GW_TURN.json" || exit 3; touch "$GW_MARK_DIR/a-in"; for i in $(seq 150); do [ -e "$GW_MARK_DIR/b-ran" ] && exit 0; sleep 0.2; done; exit 1'] },
+      b: { gate: ['bash', '-c', 'grep -q \'"gate:[^"/]*/b"\' "$GW_TURNS_DIR/$GW_TURN.json" || exit 3; grep -q \'"mode": "shared"\' "$GW_TURNS_DIR/$GW_TURN.json" || exit 4; touch "$GW_MARK_DIR/b-ran"'] },
     },
   });
   const cfgPath = path.join(fx.root, 'gw.config.json');
@@ -332,7 +333,7 @@ test('gateLock "repo": gates of different repos run side by side, each under its
   assert.equal(rB.code, 0, rB.stderr);
   const rA = await doneA;
   assert.equal(rA.code, 0, rA.stderr);
-  assert.ok(!fs.existsSync(path.join(fx.root, '.worktrees', 'gw-gate-a.lock')), 'the repo lock is let go');
+  assert.deepStrictEqual(fs.readdirSync(path.join(fx.root, '.turns')).filter((n) => n.endsWith('.json')), [], 'every turn is given up');
 });
 
 test('gateLock "repo": two gates of the SAME repo never overlap', async () => {
@@ -350,43 +351,6 @@ test('gateLock "repo": two gates of the SAME repo never overlap', async () => {
   assert.equal(r2.code, 0, r2.stderr);
   assert.equal(fs.readFileSync(path.join(fx.root, 'runs'), 'utf8').trim().split('\n').length, 2, 'both gates ran');
   assert.ok(!fs.existsSync(path.join(fx.root, 'overlap')), 'the second gate must wait for the first');
-});
-
-test('gate lock: a dead lock is stolen by ONE waiter at a time, and a holder never removes a lock that is no longer its own', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-lock-'));
-  const lock = path.join(dir, 'gw-gate.lock');
-  try {
-    // A dead holder's lock (a pid that does not exist), with ten waiters at once.
-    fs.mkdirSync(lock);
-    fs.writeFileSync(path.join(lock, 'pid'), '2147483646');
-    let inside = 0, most = 0, ran = 0;
-    await Promise.all(Array.from({ length: 10 }, () => withGateLock(lock, async () => {
-      inside++; most = Math.max(most, inside); ran++;
-      await new Promise((r) => setTimeout(r, 20));
-      inside--;
-    })));
-    assert.equal(ran, 10);
-    assert.equal(most, 1, 'never two holders, even while stealing a dead lock');
-    assert.ok(!fs.existsSync(lock) && !fs.existsSync(lock + '.steal'), 'everything is let go');
-
-    // A holder whose heartbeat went stale is stolen from; when it finishes it must leave the new holder's lock.
-    let release!: () => void;
-    const slow = withGateLock(lock, () => new Promise<void>((r) => { release = r; }), { staleMs: 60_000 });
-    for (let i = 0; i < 100 && !fs.existsSync(path.join(lock, 'owner')); i++) await new Promise((r) => setTimeout(r, 10));
-    const old = new Date(Date.now() - 120_000);
-    fs.utimesSync(lock, old, old);                                    // as if the machine slept
-    let secondIn = false, stillThere = false;
-    const second = withGateLock(lock, async () => {
-      secondIn = true;
-      release();                                                      // the first holder finishes now...
-      await slow;
-      await new Promise((r) => setTimeout(r, 50));
-      stillThere = fs.existsSync(path.join(lock, 'owner'));           // ...and must not have removed this lock
-    }, { staleMs: 60_000 });
-    await second;
-    assert.ok(secondIn && stillThere, 'the stolen-from holder left the new holder\'s lock alone');
-    assert.ok(!fs.existsSync(lock), 'and the new holder let its own go');
-  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('gates are told the changed files with both paths of a moved file, and whether --quick was asked for', async () => {
@@ -476,7 +440,7 @@ function nmFixture() {
   return { fx, nm };
 }
 
-test('relink: a session sees deps canonical installed after it started; dropped ones and dangling links go; scope links stay', async () => {
+test('status <id> relinks: a session sees deps canonical installed after it started; dropped ones and dangling links go; scope links stay', async () => {
   const { fx, nm } = nmFixture();
   const id = await startSession(fx);
   const farm = path.join(fx.wt(id, 'a'), 'node_modules');
@@ -487,7 +451,7 @@ test('relink: a session sees deps canonical installed after it started; dropped 
   // Another session's dependency lands and canonical reinstalls: new-dep hoisted, old-dep gone.
   fs.mkdirSync(path.join(nm, 'new-dep'));
   fs.rmSync(path.join(nm, 'old-dep'), { recursive: true });
-  const r = await gw(fx, ['relink', id]);
+  const r = await gw(fx, ['status', id]);  // a session named: relinked in full
   assert.equal(r.code, 0, r.stderr);
   assert.equal(fs.readlinkSync(path.join(farm, 'new-dep')), path.join(nm, 'new-dep'));
   assert.ok(fs.existsSync(path.join(farm, 'left-pad')), 'unchanged deps stay linked');
@@ -497,7 +461,7 @@ test('relink: a session sees deps canonical installed after it started; dropped 
 
   // A real dir where a link belongs (an npm install in the worktree) is reported, never deleted.
   fs.mkdirSync(path.join(farm, 'stray'));
-  const r2 = await gw(fx, ['relink', '--all']);
+  const r2 = await gw(fx, ['status', id]);
   assert.equal(r2.code, 0, r2.stderr);
   assert.match(r2.stderr, /WARNING real files where gw links belong \(stray\)/);
   assert.ok(fs.existsSync(path.join(farm, 'stray')));
@@ -651,7 +615,7 @@ test('abort with NOTHING unlanded proceeds in --in-claude without --yes; interac
   assert.ok(fs.existsSync(fx.sessionDir(id2)));
 });
 
-// ── ready (done-done) ────────────────────────────────────────────────────────
+// ── ready ────────────────────────────────────────────────────────────────────
 
 test('ready fails while work is unlanded and passes after it lands', async () => {
   const fx = makeFixture();
@@ -660,7 +624,7 @@ test('ready fails while work is unlanded and passes after it lands', async () =>
 
   const notReady = await gw(fx, ['ready']);
   assert.equal(notReady.code, 1);
-  assert.match(notReady.stdout, /NOT done-done/);
+  assert.match(notReady.stdout, /NOT ready/);
   assert.match(notReady.stdout, /has unlanded work/);
 
   const land = await gw(fx, ['done', id, '-m', 'feat: wip']);
@@ -1087,7 +1051,7 @@ test('hooks: start, land, fail and abort each run every executable hook with the
   assert.deepStrictEqual(e.slice(3).map((x) => [x.event, x.id]), [['start', id2], ['abort', id2]]);
 });
 
-test('size: files, lines, areas and tests per repo, committed and uncommitted, new files included', async () => {
+test('status carries each session\'s size: files, lines, areas and tests per repo, committed and uncommitted, new files included', async () => {
   const fx = makeFixture({ repos: { a: {}, b: {}, c: {} } });
   const id = JSON.parse((await gw(fx, ['start', '--prompt', 'x', '--name', 'big', '--json'])).stdout).id;
   const a = fx.wt(id, 'a');
@@ -1098,17 +1062,176 @@ test('size: files, lines, areas and tests per repo, committed and uncommitted, n
   fs.writeFileSync(path.join(a, 'notes.md'), 'x\ny\n');                  // new, untracked
   fs.mkdirSync(path.join(fx.wt(id, 'b'), 'test'));
   fs.writeFileSync(path.join(fx.wt(id, 'b'), 'test', 'retry.test.ts'), 'it\n');
-  const r = await gw(fx, ['size', id, '--json']);
+  const r = await gw(fx, ['status', id, '--json']);
   assert.strictEqual(r.code, 0, r.stderr);
   const got = JSON.parse(r.stdout);
-  assert.strictEqual(got.id, id);
-  assert.deepStrictEqual(got.repos, [
+  assert.strictEqual(got.sessions.length, 1);
+  assert.strictEqual(got.sessions[0].id, id);
+  const size = got.sessions[0].size;
+  assert.deepStrictEqual(size.repos, [
     { repo: 'a', files: 2, added: 5, deleted: 0, areas: ['.', 'src'], tests: false },
     { repo: 'b', files: 1, added: 1, deleted: 0, areas: ['test'], tests: true },
   ]);
-  assert.deepStrictEqual(got.total, { files: 3, added: 6, deleted: 0 });
-  assert.strictEqual(got.tests, true);
-  const plain = await gw(fx, ['size', id]);
-  assert.match(plain.stdout, /^total\t3 files\t\+6 -0\ttests$/m);
-  assert.notStrictEqual((await gw(fx, ['size', 'WT-999'])).code, 0);
+  assert.deepStrictEqual(size.total, { files: 3, added: 6, deleted: 0 });
+  assert.strictEqual(size.tests, true);
+  const plain = await gw(fx, ['status', id]);
+  assert.match(plain.stdout, new RegExp(`^${id}  3 file\\(s\\), \\+6 -0, tests`, 'm'));
+  assert.notStrictEqual((await gw(fx, ['status', 'WT-999'])).code, 0);
+});
+
+// ── machine turns (gw run, and the gate's turn) ──────────────────────────────
+
+test('turns: alone conflicts with everything; shared only over a resource; a held turn covers no more than it holds', () => {
+  const alone = { mode: 'alone' as const, uses: [] }, shared = { mode: 'shared' as const, uses: [] }, card = { mode: 'shared' as const, uses: ['card'] };
+  assert.ok(conflicts(alone, shared) && conflicts(shared, alone) && conflicts(alone, alone));
+  assert.ok(!conflicts(shared, shared) && !conflicts(shared, card));
+  assert.ok(conflicts(card, card));
+  assert.ok(covers(alone, card) && covers(alone, alone) && covers(card, shared) && covers(card, card));
+  assert.ok(!covers(shared, alone) && !covers(shared, card));
+});
+
+const until = async (cond: () => boolean, ms = 20_000): Promise<void> => {
+  for (const end = Date.now() + ms; !cond(); ) { if (Date.now() > end) throw new Error('timed out waiting'); await new Promise((r) => setTimeout(r, 50)); }
+};
+const lines = (f: string): string[] => { try { return fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean); } catch { return []; } };
+const turnFiles = (fx: { root: string }): string[] => { try { return fs.readdirSync(path.join(fx.root, '.turns')).filter((n) => n.endsWith('.json')); } catch { return []; } };
+// A job that logs when it starts and ends, `secs` apart.
+const job = (log: string, name: string, secs: number): string[] => ['bash', '-c', `echo "${name} in" >> "${log}"; sleep ${secs}; echo "${name} out" >> "${log}"`];
+
+test('gw run: shared turns overlap; an alone turn waits for them, and a shared one queued after it waits for it', async () => {
+  const fx = makeFixture();
+  const log = path.join(fx.root, 'log');
+  const s1 = gw(fx, ['run', '--shared', '--', ...job(log, 's1', 2)]);
+  const s2 = gw(fx, ['run', '--', ...job(log, 's2', 2)]);                           // shared is the default
+  await until(() => lines(log).filter((l) => l.endsWith(' in')).length === 2);       // both run at once
+  const a = gw(fx, ['run', '--alone', '--why', 'frame times', '--', ...job(log, 'a', 1)]);
+  await until(() => turnFiles(fx).length === 3);
+  const s3 = gw(fx, ['run', '--shared', '--', ...job(log, 's3', 0.2)]);
+  await until(() => turnFiles(fx).length === 4);
+  const st = JSON.parse((await gw(fx, ['status', '--json'])).stdout);
+  const byCmd = (c: string) => st.turns.find((t: { cmd: string }) => t.cmd.includes(`echo "${c} in"`));
+  assert.strictEqual(byCmd('a').state, 'waiting');
+  assert.strictEqual(byCmd('a').why, 'frame times');
+  assert.strictEqual(byCmd('a').waitingFor.length, 2, 'the alone turn waits for both shared ones');
+  assert.deepStrictEqual(byCmd('s3').waitingFor, [byCmd('a').id], 'the later shared turn waits for the alone one only');
+  for (const r of await Promise.all([s1, s2, a, s3])) assert.strictEqual(r.code, 0, r.stderr);
+  const l = lines(log);
+  assert.ok(l.indexOf('a in') > l.indexOf('s1 out') && l.indexOf('a in') > l.indexOf('s2 out'), l.join(','));
+  assert.ok(l.indexOf('s3 in') > l.indexOf('a out'), `s3 must not jump the alone turn: ${l.join(',')}`);
+  assert.deepStrictEqual(turnFiles(fx), [], 'every turn is given up');
+});
+
+test('gw run: a resource is held by one turn at a time; exit codes pass through; the command goes after --', async () => {
+  const fx = makeFixture();
+  const log = path.join(fx.root, 'log');
+  const [c1, c2] = await Promise.all([gw(fx, ['run', '--use', 'card', '--', ...job(log, 'c1', 1)]), gw(fx, ['run', '--use', 'card', '--', ...job(log, 'c2', 1)])]);
+  assert.strictEqual(c1.code, 0, c1.stderr); assert.strictEqual(c2.code, 0, c2.stderr);
+  const l = lines(log);
+  assert.ok(l[1].endsWith(' out') && l[2].endsWith(' in'), `card turns never overlap: ${l.join(',')}`);
+  assert.strictEqual((await gw(fx, ['run', '--', 'bash', '-c', 'exit 7'])).code, 7);
+  const bad = await gw(fx, ['run', '--alone', 'make']);
+  assert.notStrictEqual(bad.code, 0);
+  assert.match(bad.stderr, /the command goes after --/);
+  assert.match((await gw(fx, ['run', '--alone', '--shared', '--', 'true'])).stderr, /contradict/);
+});
+
+test('gw run inside a turn runs at once when its turn covers it, and is refused (never left waiting on itself) when not', async () => {
+  const fx = makeFixture();
+  const inner = (args: string) => `env -u GW_ROOT ${path.join(import.meta.dirname, '..', 'node_modules', '.bin', 'tsx')} ${GW_TS} run ${args}`;
+  const ok = await gw(fx, ['run', '--shared', '--use', 'card', '--', 'bash', '-c', `${inner('--use card -- true')} && ${inner('-- true')}`]);
+  assert.strictEqual(ok.code, 0, ok.stderr);
+  const refused = await gw(fx, ['run', '--shared', '--', 'bash', '-c', inner('--alone -- true')]);
+  assert.notStrictEqual(refused.code, 0);
+  assert.match(refused.stderr, /runs inside turn #\d+ .* does not cover alone/);
+});
+
+test('a turn outlives a killed gw while its job runs, and is given up when the job ends', async () => {
+  const fx = makeFixture();
+  const holder = gw(fx, ['run', '--use', 'card', '--', 'bash', '-c', `touch "${fx.root}/in"; sleep 2; touch "${fx.root}/out"`]);
+  await until(() => fs.existsSync(path.join(fx.root, 'in')));
+  const t = JSON.parse(fs.readFileSync(path.join(fx.root, '.turns', turnFiles(fx)[0]), 'utf8'));
+  process.kill(t.pid, 'SIGKILL');                                                      // gw dies; the job runs on
+  await holder;
+  const next = await gw(fx, ['run', '--use', 'card', '--', 'bash', '-c', `test -e "${fx.root}/out"`]);
+  assert.strictEqual(next.code, 0, `the next card turn started before the orphaned job ended: ${next.stderr}`);
+  assert.deepStrictEqual(turnFiles(fx), []);
+});
+
+test('a gate waits for an --alone turn on the machine before it starts (a land never spoils a timing run)', async () => {
+  const fx = makeFixture({ repos: { a: { gate: ['bash', '-c', 'test -e "$GW_MARK_DIR/alone-out"'] } } });
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'x.txt'), 'x\n');
+  const alone = gw(fx, ['run', '--alone', '--', 'bash', '-c', `touch "${fx.root}/alone-in"; sleep 2; touch "${fx.root}/alone-out"`]);
+  await until(() => fs.existsSync(path.join(fx.root, 'alone-in')));
+  const r = await gw(fx, ['done', id, '-m', 'feat: x'], { env: { GW_MARK_DIR: fx.root } });
+  assert.strictEqual(r.code, 0, r.stderr);
+  assert.match(r.stderr, /gate waiting for its turn on this machine, behind:/);
+  assert.match(r.stderr, /turn wait/);
+  assert.strictEqual((await alone).code, 0);
+});
+
+test('status outside a workspace shows the machine\'s turns only', async () => {
+  const fx = makeFixture();
+  const away = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-away-'));
+  try {
+    const holder = gw(fx, ['run', '--alone', '--why', 'bench', '--', 'bash', '-c', `touch "${fx.root}/in"; sleep 1`]);
+    await until(() => fs.existsSync(path.join(fx.root, 'in')));
+    const r = await gw(fx, ['status', '--json'], { cwd: away, env: { GW_ROOT: away } });
+    assert.strictEqual(r.code, 0, r.stderr);
+    const got = JSON.parse(r.stdout);
+    assert.strictEqual(got.root, null);
+    assert.strictEqual(got.turns.length, 1);
+    assert.strictEqual(got.turns[0].mode, 'alone');
+    assert.strictEqual(got.turns[0].state, 'running');
+    assert.strictEqual(got.turns[0].why, 'bench');
+    const plain = await gw(fx, ['status'], { cwd: away, env: { GW_ROOT: away } });
+    assert.match(plain.stdout, /This machine:\n  running \S+\s+#\d+ .*alone; bench/);
+    await holder;
+  } finally { fs.rmSync(away, { recursive: true, force: true }); }
+});
+
+// ── ready tidies up; setup is the one setup verb ─────────────────────────────
+
+test('ready removes a session with nothing to land once it has been idle 2 days, and keeps a recent one', async () => {
+  const fx = makeFixture();
+  const old = JSON.parse((await gw(fx, ['start', '--prompt', 'x', '--name', 'old', '--json'], { env: { GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z' } })).stdout).id;
+  const fresh = JSON.parse((await gw(fx, ['start', '--prompt', 'x', '--name', 'fresh', '--json'])).stdout).id;
+  const r = await gw(fx, ['ready', '--json']);
+  assert.strictEqual(r.code, 0, r.stderr);
+  const got = JSON.parse(r.stdout);
+  assert.deepStrictEqual(got.removed, [old]);
+  assert.ok(!fs.existsSync(fx.sessionDir(old)), 'the idle one is gone');
+  assert.ok(fs.existsSync(fx.sessionDir(fresh)), 'the recent one stays');
+});
+
+test('setup: --check changes nothing; outside a workspace it asks before making one (--yes for scripts); it wires the shell once and drops retired commands', async () => {
+  const fx = makeFixture();
+  const home = fs.mkdtempSync(path.join(fx.root, 'home-'));
+  const env = { HOME: home, CODEX_HOME: path.join(home, '.codex'), SHELL: '/bin/bash' };
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-ws-'));   // outside the fixture's workspace
+  sh('git', ['init', '-q', '-b', 'main', path.join(ws, 'app')]);
+  const cfg = path.join(ws, 'gw.config.json');
+
+  const check = await gw(fx, ['setup', '--check'], { cwd: ws, env: { ...env, GW_ROOT: ws } });
+  assert.strictEqual(check.code, 0, check.stderr);
+  assert.ok(!fs.existsSync(cfg) && !fs.existsSync(path.join(home, '.bashrc')) && !fs.existsSync(path.join(home, '.claude')), '--check writes nothing');
+
+  fs.mkdirSync(path.join(home, '.claude', 'commands'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', 'commands', 'donedone.md'), 'old: run gw.ts ready\n');
+  fs.writeFileSync(path.join(home, '.claude', 'commands', 'mine.md'), 'my own command\n');
+  const asked = await gw(fx, ['setup'], { cwd: ws, env: { ...env, GW_ROOT: ws } });
+  assert.strictEqual(asked.code, 0, asked.stderr);
+  assert.ok(!fs.existsSync(cfg), 'no workspace made without a yes');
+  assert.match(asked.stderr, /re-run: gw setup --yes/);
+  assert.ok(fs.existsSync(path.join(home, '.claude', 'commands', 'ready.md')));
+  assert.ok(!fs.existsSync(path.join(home, '.claude', 'commands', 'donedone.md')), 'a retired gw command is removed');
+  assert.ok(fs.existsSync(path.join(home, '.claude', 'commands', 'mine.md')), 'other commands are kept');
+  assert.match(fs.readFileSync(path.join(home, '.bashrc'), 'utf8'), /source .*gw\.sh/);
+
+  const made = await gw(fx, ['setup', '--yes'], { cwd: ws, env: { ...env, GW_ROOT: ws } });
+  assert.strictEqual(made.code, 0, made.stderr);
+  assert.strictEqual(JSON.parse(fs.readFileSync(cfg, 'utf8')).repos[0].key, 'app');
+  assert.ok(fs.existsSync(path.join(ws, 'CLAUDE.md')));
+  assert.strictEqual(fs.readFileSync(path.join(home, '.bashrc'), 'utf8').match(/gw\.sh/g)!.length, 1, 'the shell is wired once');
+  fs.rmSync(ws, { recursive: true, force: true });
 });

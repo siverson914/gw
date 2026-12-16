@@ -7,12 +7,12 @@
 Coding agents are excellent inside one repo. Real changes span three — API + web + worker. The moment a task crosses repos you're back to juggling branches, keeping three checkouts in lockstep, and hoping you didn't land two of the three. `gw` removes that: every unit of work gets a parallel mirror of your workspace, with **every repo on a fresh branch off `origin/<base>`**. The agent edits across all of them in one session; `gw done` gates, squash-merges, and pushes only the repos that actually changed — atomically per repo, idempotent, and built so a failure can't strand your work.
 
 ```
-gw install  →   wire the gw command into your shell (one time, idempotent)
-gw init     →   detect repos, write config, install Claude commands + Codex skills
+gw setup    →   wire the shell, make the workspace, install Claude commands + Codex skills
 gw start    →   type a task; pick Claude, Codex, or Grok; launch it in generic git worktrees
 /done       →   Claude: gate + squash-merge + push — only changed repos
 $gw-done    →   Codex: the same shared landing workflow
 gw ready    →   "is anything unlanded? safe to deploy?" — one verdict
+gw run      →   wait for a turn on this machine, so a build never spoils a timing run
 ```
 
 Your live checkouts are **only ever merged into, never edited in place** — so several sessions run side by side without colliding.
@@ -24,11 +24,11 @@ Your live checkouts are **only ever merged into, never edited in place** — so 
 ```bash
 git clone https://github.com/siverson914/gw    # clone anywhere
 cd gw && npm install
-npm run gw install                              # appends `source <this-clone>/gw.sh` to your rc
-exec $SHELL                                     # reload — then `gw doctor` to verify
+npm run gw setup                                # checks tools, appends `source <this-clone>/gw.sh` to your rc
+exec $SHELL                                     # reload
 ```
 
-`gw install` writes the **absolute path of this clone** into your `~/.bashrc` or `~/.zshrc` (idempotent; `--rc <file>` to target one, `--print` to just show the line). If that rc is a symlink from a shared dotfiles repo and a per-machine `~/.zshrc.local` / `~/.bashrc.local` exists, it writes there instead, so the machine-specific path never lands in shared dotfiles. `gw doctor` checks tools + shell wiring and tells you what's missing.
+`gw setup` writes the **absolute path of this clone** into your `~/.bashrc` or `~/.zshrc` once (`--rc <file>` to target one). If that rc is a symlink from a shared dotfiles repo and a per-machine `~/.zshrc.local` / `~/.bashrc.local` exists, it writes there instead, so the machine-specific path never lands in shared dotfiles. `gw setup --check` reports tools, shell wiring and workspace, and changes nothing.
 
 Point it at the directory that holds your repos as siblings:
 
@@ -39,7 +39,7 @@ Point it at the directory that holds your repos as siblings:
 
 ```bash
 cd ~/Github/MyProject
-gw init          # autodetects repos, remotes, bases, deps & gates → gw.config.json
+gw setup         # asks, then autodetects repos, remotes, bases, deps & gates → gw.config.json
 gw start         # type your task → you're now in an isolated, multi-repo session
 ```
 
@@ -99,22 +99,17 @@ Run `gw done` directly (no agent) and it still builds a structured message from 
 
 | Command | What it does |
 |---|---|
-| `gw install [--rc <file>] [--print]` | Append `source <clone>/gw.sh` to your shell rc so the `gw` command exists in every shell. Idempotent; uses this clone's absolute path. Run once as `npm run gw install`. |
-| `gw doctor` | Preflight: required tools, optional `claude`, `codex`, and `grok` launchers, shell wiring, and workspace discovery. |
-| `gw init [--repo owner/name …] [--force]` | Detect sibling repos, write `gw.config.json`, and install Claude slash commands plus Codex skills. |
+| `gw setup [--check] [--yes] [--force] [--repo owner/name …] [--rc <file>]` | Everything that makes gw work, safe to re-run: checks the tools (required: node, a local tsx, git), wires `source <clone>/gw.sh` into your shell rc once, makes the workspace when there is none (detects sibling repos and writes `gw.config.json`; it asks first, `--yes` for scripts, `--repo` clones repos into it, `--force` remakes the config), installs the Claude slash commands and Codex/agy skills, the gw guidance block in the workspace's `CLAUDE.md`/`AGENTS.md`, and the write guard. Bootstrap with `npm run gw setup`. `--check` only reports. |
 | `gw start [WT-id] [--no-continue] [--new]` | Branch every repo, open the prompt box with **Run with** rows (agent + model) and an **Effort** row (reasoning effort for the selected agent; `default` = provider default), and launch the selection. The choice is saved with the session, so resume uses the same agent, model, and effort. `--agent`/`--model`/`--effort` are available for scripts. |
-| `gw done [--pr] [--no-check] [--quick\|--full] [-m msg]` | For every changed repo: commit, gate, squash-merge to its base, push. Untouched repos skipped; one red gate lands nothing. `--pr` opens a PR per repo instead. `--quick` runs each repo's lighter, diff-scoped `gateQuick` (falling back to the full `gate`, so never *less* safe); `--full` forces the full gate even where a repo sets `gateQuickDefault`. Without `-m`, the message is composed from the branch's own commits (the `/done` skill writes a richer one). |
+| `gw done [--pr] [--no-check] [--no-sync] [--quick\|--full] [-m msg]` | For every changed repo: commit, gate, squash-merge to its base, push. The gate takes a shared [turn on this machine](#machine-turns-gw-run), so it never starts beside an `--alone` job. Untouched repos skipped; one red gate lands nothing. `--pr` opens a PR per repo instead. `--quick` runs each repo's lighter, diff-scoped `gateQuick` (falling back to the full `gate`, so never *less* safe); `--full` forces the full gate even where a repo sets `gateQuickDefault`. Without `-m`, the message is composed from the branch's own commits (the `/done` skill writes a richer one). |
 | `gw done --show` | Read-only: print the net per-repo diff that would land (the session's own work, vs the merge base with `origin/<base>` — never other people's newer commits, inverted), staging/gating/merging nothing. Used by `/done` to compose the commit message before landing. |
 | `gw start --herdr [--no-herdr]` | Inside [Herdr](https://herdr.dev): open the session in a new tab of the current Herdr workspace (label = session id, cwd = session dir) and launch the agent there with the same agent, model, effort, resume flags, and prompt as a normal start. Your pane keeps focus and your shell doesn't move. Prints the session id and tab id, tab-separated (with `--json`, the usual record plus `herdr: {workspace, tab, pane}`). Outside Herdr it fails rather than launching in place. `"herdr": true` in `gw.config.json` makes it the default inside Herdr; `--no-herdr` launches in place anyway. |
 | `gw start --prompt "…" --name slug --json` | Scripted start for agents: no prompt box, no namer, no `cd`, no launch — prints `{id, dir, branch, repos[], agent, …}`. `--no-launch` alone prints just the dir. See [Driving gw from an agent](#driving-gw-from-an-agent). |
-| `gw status [--json]` | One-glance cross-repo + worktree view: branch, uncommitted/untracked, ahead/behind. `--json` adds per-session unlanded work, idle time, and, for sessions opened with `--herdr`, the Herdr tab and pane and whether that pane is still open. |
-| `gw ready [--json]` | The **done-done** check: no session holds unlanded work, every checkout sits exactly on `origin/<base>`. Exit 0 = a deploy ships exactly what landed. |
-| `gw size [WT-id] [--json]` | How big a session's change is, per repo and in total: files, lines added and deleted (committed and uncommitted, new files included, vs the merge base), the top-level areas touched, and whether any test file changed. Read-only and offline. A fact, not a verdict: the caller decides what is too big. |
+| `gw status [WT-id] [--json]` | Every session (or the one named): branch, uncommitted/untracked, ahead/behind, and its size per repo and in total (files, lines added and deleted vs the merge base, new files included, areas touched, whether a test file changed: a fact, not a verdict). Then this machine's turns. `--json` adds per-session unlanded work, idle time, `size`, and, for sessions opened with `--herdr`, the Herdr tab and pane and whether it is still open, plus `turns`. Re-links node_modules farms whose canonical install changed (a session named: all of its farms). Outside a workspace it shows the turns only. |
+| `gw ready [--json]` | Safe to deploy? No session holds unlanded work, every checkout sits exactly on `origin/<base>` (fast-forwarded where it can be). Exit 0 = a deploy ships exactly what landed. It also removes sessions with nothing to land that have been idle 2 days (not one whose Herdr tab is open, nor the one it runs in), listed as `removed`. |
+| `gw run [--alone\|--shared] [--use name]… [--why text] -- <cmd>` | Wait for a turn on this machine, run the command, give the turn up when it ends, crash included. See [Machine turns](#machine-turns-gw-run). |
 | `gw abort [WT-id] [--yes]` | Discard a session's branch work in every repo. Base branches are never touched. Agent wrappers use `--in-agent`, which refuses to discard unlanded work unless `--yes` is passed, so an agent can never silently destroy real work. |
-| `gw prune [--older-than 2d] [--dry-run]` | Remove fully-landed, idle sessions. |
-| `gw relink [WT-id\|--all]` | Re-sync a session's (or every session's) node_modules links with the canonical install, keeping its own workspace-scope links. Run after `npm install` in a canonical checkout; `done`, re-entering `start`, and `status` (when the canonical install changed) do it automatically. |
-| `gw setup` | (Re)install Claude commands and Codex skills, refresh the gw guidance block in the workspace's `CLAUDE.md`/`AGENTS.md`, then sanity-check tools/repos. Run once per machine: the commands find the workspace from the worktree they run in, so one install serves every gw workspace on that machine. |
-| `/done` or `$gw-done` | Agent-facing wrappers around the same `gw done` engine. Claude also gets `/abort`, `/donedone`, and `/gw-sessions`; Codex gets `$gw-abort`, `$gw-donedone`, and `$gw-sessions`. |
+| `/done` or `$gw-done` | Agent-facing wrappers around the same `gw done` engine. Claude also gets `/df` (done without the gate), `/abort`, `/ready`, and `/gw-sessions`; Codex gets `$gw-df`, `$gw-abort`, `$gw-ready`, and `$gw-sessions`. `gw setup` removes the retired `/donedone`. |
 
 Legacy `WS-` session ids created before the `WT-` rename are still resolvable and landable.
 
@@ -164,7 +159,7 @@ gw abort WT-013 --in-agent                                       # refuses unlan
 gw ready --json                                                  # {"ready": true, …}, exit 0 = safe to deploy
 ```
 
-Agents learn this without being told: `gw init`/`gw setup` keep a short **gw guidance block** in the workspace root's `CLAUDE.md` and `AGENTS.md`, from [`templates/workspace-agents.md`](templates/workspace-agents.md). It explains what a session is, the "canonical checkouts are read-only" rule, and which of `/done`, `/abort`, `/gw-sessions`, `/donedone` to use when. The block sits between `<!-- gw:begin -->` / `<!-- gw:end -->` markers. Re-running `gw setup` refreshes it and leaves the rest of the file alone. Agents working on gw itself should read [`AGENTS.md`](AGENTS.md).
+Agents learn this without being told: `gw setup` keeps a short **gw guidance block** in the workspace root's `CLAUDE.md` and `AGENTS.md`, from [`templates/workspace-agents.md`](templates/workspace-agents.md). It explains what a session is, the "canonical checkouts are read-only" rule, and which of `/done`, `/abort`, `/gw-sessions`, `/ready` to use when. The block sits between `<!-- gw:begin -->` / `<!-- gw:end -->` markers. Re-running `gw setup` refreshes it and leaves the rest of the file alone. Agents working on gw itself should read [`AGENTS.md`](AGENTS.md).
 
 The installed command calls `src/gw.ts` by path rather than the `gw` shell function. `--prompt`/`--name` always create a **new** session, even from inside a worktree. `--json` output goes to stdout alone, and logs go to stderr.
 
@@ -177,7 +172,24 @@ gw start --herdr --agent claude --prompt "$(cat brief.md)" --name retry-fix --js
 
 The agent starts in a new, unfocused Herdr tab named after the session. The prompt goes over through a mode-600 file in the session dir (`.gw-launch`, removed once read), not typed into the pane, so multi-line text, quotes and `$` arrive intact. The only thing typed into the tab is `sh <gw>/gw-launch.sh <file>`, so the tab's shell doesn't need the `gw` function. gw types it only once the new shell has drawn its prompt and nothing from its rc is still running (it gives up waiting after 10s and sends it anyway, with a warning). `/gw-sessions` teaches agents this flow, including following the tab's agent with `herdr agent wait`/`read` on the returned pane id. Land or discard it later by id, as above. `herdr: true` in config never applies to `--json` or `--no-launch` starts, so orchestration scripts keep driving their own sessions unless they ask for a tab.
 
-Without a terminal, the `gw` shell function never `cd`s or launches. It creates the worktrees and prints where they are, so an agent's persistent shell isn't moved into a new worktree. When sourced, `gw.sh` also exports `GW_HOME`. That keeps `gw` working in shells that rebuild functions from a snapshot, such as Claude Code's Bash tool. (`gw doctor` checks this. If it's missing, open a new shell and restart the agent.)
+Without a terminal, the `gw` shell function never `cd`s or launches. It creates the worktrees and prints where they are, so an agent's persistent shell isn't moved into a new worktree. When sourced, `gw.sh` also exports `GW_HOME`. That keeps `gw` working in shells that rebuild functions from a snapshot, such as Claude Code's Bash tool. (`gw setup --check` checks this. If it's missing, open a new shell and restart the agent.)
+
+## Machine turns: `gw run`
+
+Several sessions on one machine share its cores and, often, one graphics card. Some work needs the machine to itself (a frame-time measurement), some is heavy but can share (builds, gates), some needs one device (the card). `gw run` is the one queue for that, per machine, with no fixed waits, no load-average guesses and no searching the process list:
+
+```bash
+gw run --alone --use card --why "frame times, seed 2" -- tools/bench.sh   # nothing else queued runs beside it
+gw run --shared -- ./build.sh                                               # beside other shared turns (the default)
+gw run --use card -- tools/screenshot.sh                                    # shared, but the card to itself
+```
+
+- **The rule.** Two turns conflict when either is `--alone`, or both `--use` the same name. A turn starts the moment no running turn conflicts with it and no earlier-queued conflicting turn is still waiting. So it never waits on work it doesn't conflict with, and an `--alone` turn is never starved by shared ones that arrive after it.
+- **Release.** A turn is given up when its command ends, crash included. With no terminal (an agent's or a script's job), the command runs in its own process group and the turn stays held while any of it runs, even if `gw` itself is killed. Each pid is stored with its start time, so a reused pid never holds the queue. The next process that looks removes a dead turn: no heartbeats, no stale timers.
+- **Nesting.** The command gets `GW_TURN`. A `gw run` (or a gate) inside it that asks for no more than its turn holds runs at once; one that asks for more (`--alone` inside a shared turn) is refused with a message, never left waiting on its own parent. Wrap heavy commands in a project's own scripts, so nobody has to remember to.
+- **Gates.** `gw done`'s gate takes a shared turn holding `gate:<workspace>` (one gate per workspace at a time), or `gate:<workspace>/<repo>` with `"gateLock": "repo"`, or no gate resource with `"none"`. A land never starts in the middle of an `--alone` measurement.
+- **Seeing it.** `gw status` lists running and waiting turns (who, what, why, for how long, waiting for which); `--json` gives them as `turns`. The queue lives in `~/.local/share/gw/turns/` (or `$GW_TURNS_DIR`): one JSON file per turn, plain to read for any tool (the Gipity Control agent shows it per machine). It works with no server and no network.
+- **Limits.** Only work that goes through the queue is coordinated: a build started outside it can still spoil a measurement. An `--alone` turn waits for running shared turns to finish; it never stops them.
 
 ## Hooks: telling another tool what happened
 
@@ -223,7 +235,7 @@ It keeps one worktree set per session under `<root>/.worktrees/<WT-id>/<repo>` �
   "docker": false,                                 // write .dockerignore into session dirs (linked deps stay out of build contexts)
   "herdr": false,                                  // inside Herdr, `gw start` opens each session in a new Herdr tab (as --herdr)
   "sessionGate": null,                             // optional cross-repo check (see below)
-  "gateLock": "workspace",                         // one gate at a time per "workspace" (default) or per "repo" (see below)
+  "gateLock": "workspace",                         // the gate holds "workspace" (default), "repo" or "none" in the machine queue (see below)
   "warnDirs": [],                                  // published-but-not-gw-managed dirs `ready` warns about
   "repos": [
     {
@@ -252,10 +264,10 @@ automatically. Each session saves its selection in
 
 - **`linkPaths`** are symlinked into every worktree so gates can run without re-installing deps. **They must stay gitignored** — gw will never commit *or delete* a linkPath, and warns if one is tracked (a `.env` belongs here, never in git).
 - **`sessionGate`**: `{ "repo": "server", "commands": [["npx","tsx","scripts/build-docs.ts","--check"]] }` — runs from that repo's worktree to catch cross-repo drift (e.g. a generated file) a per-repo gate would miss. Skipped when that repo itself changed (its own gate covers it).
-- **`gateLock`**: by default only one gate runs at a time in the whole workspace, so concurrent suites can't starve a shared test DB. Set `"repo"` when the repos' gates don't share such a resource: a gate then waits only for another gate of the *same* repo, so a short gate in one repo isn't queued behind a long one in another. `--no-lock` skips either lock.
+- **`gateLock`**: every gate takes a shared turn on the machine (see [Machine turns](#machine-turns-gw-run)). By default it also holds the workspace's gate, so only one gate runs at a time in the whole workspace and concurrent suites can't starve a shared test DB. Set `"repo"` when the repos' gates don't share such a resource: a gate then waits only for another gate of the *same* repo. `"none"` holds no gate resource at all.
 - **`gateQuick`**: an optional lighter, diff-scoped gate used under `gw done --quick`; without it, `--quick` runs the full `gate` (never *less* safe). Every gate — full or quick — is handed `GW_BASE` (the base ref) and `GW_CHANGED_FILES` (newline-separated paths changed on the branch), so a quick gate can run just the affected tests (e.g. `jest --changedSince=$GW_BASE`). A moved file is listed under both its old and its new path. `GW_GATE_QUICK` is `1` when `--quick` was asked for, so a repo with no `gateQuick` of its own can tell that another repo's gate in the same `done` is the light one.
 - **`gateQuickDefault`**: set `true` to run `gateQuick` on *every* land without `--quick` (pass `--full` to force the complete gate anyway). Only safe where something downstream re-runs the full suite — e.g. a deploy that gates on tests. A repo that ships straight from a land with no later full run should leave this off so its full `gate` stays the pre-ship line.
-- **`gateWide`** / **`gateWideWhen`**: when any changed file matches a `gateWideWhen` glob (`*` within a path segment, `**` any depth), gw runs `gateWide` instead of `gate`/`gateQuick`, even under `--quick` or `gateQuickDefault`. Use it for changes a diff-scoped run can't localize: migrations, a shared package, middleware. Keep the list to the truly risky paths: the wide gate holds the workspace gate lock for its whole run. `gateWideTimeoutMs` gives it a realistic timeout (a whole suite outlasts the 25 min default); `GW_GATE_TIMEOUT_MS` still overrides every gate.
+- **`gateWide`** / **`gateWideWhen`**: when any changed file matches a `gateWideWhen` glob (`*` within a path segment, `**` any depth), gw runs `gateWide` instead of `gate`/`gateQuick`, even under `--quick` or `gateQuickDefault`. Use it for changes a diff-scoped run can't localize: migrations, a shared package, middleware. Keep the list to the truly risky paths: the wide gate holds the workspace's gate for its whole run. `gateWideTimeoutMs` gives it a realistic timeout (a whole suite outlasts the 25 min default); `GW_GATE_TIMEOUT_MS` still overrides every gate.
 - **`nmScope`**: set only for npm/yarn **workspace** monorepos where `node_modules/<scope>/*` symlinks back into the repo; gw rebuilds those links per-worktree so a worktree's edits to a local package are seen by its own tests. That farm is a snapshot, so gw re-syncs it with the canonical install (`gw relink`) on `gw done` before the gate, on re-entering a session, and from `gw status` whenever the canonical `node_modules/.package-lock.json` changed. Never run `npm install` inside a worktree (the write guard blocks it for Claude): install in the canonical checkout, then `gw relink --all`.
 
 ## Testing

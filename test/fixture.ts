@@ -118,11 +118,14 @@ export function gw(fx: Fixture, args: string[], opts: { cwd?: string; env?: Reco
     // own "main" base with the outer process's "origin/<base>" — breaking every fetch
     // the fixture does against its local bare "origin". The fixture's base always comes
     // from its own generated gw.config.json.
-    const { GW_BASE: _leakedBase, GW_CHANGED_FILES: _leakedChanged, ...inheritedEnv } = process.env;
+    // GW_TURN likewise: the outer gate runs in a turn on this machine, and a nested gw
+    // would take that as its own (the fixture has its own queue, GW_TURNS_DIR).
+    const { GW_BASE: _leakedBase, GW_CHANGED_FILES: _leakedChanged, GW_TURN: _leakedTurn, ...inheritedEnv } = process.env;
     const child = spawn(TSX, [GW_TS, ...args], {
       cwd: opts.cwd ?? fx.root,
-      // GW_HOOKS_DIR: never this machine's real hooks (the Control agent's) from a test.
-      env: { ...inheritedEnv, ...GIT_ENV, GW_ROOT: fx.root, GW_OUT: out, GW_HOOKS_DIR: path.join(fx.root, '.no-hooks'), ...opts.env },
+      // GW_HOOKS_DIR / GW_TURNS_DIR: never this machine's real hooks (the Control agent's)
+      // or its real queue of turns from a test.
+      env: { ...inheritedEnv, ...GIT_ENV, GW_ROOT: fx.root, GW_OUT: out, GW_HOOKS_DIR: path.join(fx.root, '.no-hooks'), GW_TURNS_DIR: path.join(fx.root, '.turns'), ...opts.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '', stderr = '';

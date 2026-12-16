@@ -17,7 +17,7 @@
  * node_modules are links into the canonical checkout's, so npm there replaces the
  * links with real dirs and can gut the canonical install every session shares.
  * `npm install --package-lock-only` (edits only package-lock.json) is allowed.
- * Install in the canonical checkout instead, then `gw relink --all`.
+ * Install in the canonical checkout instead, then `gw status` (it relinks every session whose install changed).
  *
  * Contract: JSON on stdin ({ cwd, tool_name, tool_input: { file_path |
  * notebook_path | command } }); exit 2 + stderr blocks the tool call and shows
@@ -56,7 +56,7 @@ function npmInWorktree(command, cwd) {
   const root = findWorkspace(cwd);
   const inSession = (root && within(cwd, path.join(root, '.worktrees'))) || /(?:^|[\s/'"=])\.worktrees\/[^/\s]+\//.test(command);
   if (!inSession) return null;
-  return `gw: \`npm ${m[1]}\` inside a gw session worktree is blocked: the worktree's node_modules are links into the canonical checkout, and npm would replace them and can wreck the install every session shares. Add a dependency with \`npm install --package-lock-only --ignore-scripts <pkg>\` here (it only edits package.json/package-lock.json), install for real in the canonical checkout after it lands, then run \`gw relink --all\`.\n`;
+  return `gw: \`npm ${m[1]}\` inside a gw session worktree is blocked: the worktree's node_modules are links into the canonical checkout, and npm would replace them and can wreck the install every session shares. Add a dependency with \`npm install --package-lock-only --ignore-scripts <pkg>\` here (it only edits package.json/package-lock.json), install for real in the canonical checkout after it lands, then run \`gw status\` (it relinks every session whose install changed).\n`;
 }
 
 function main(raw) {
