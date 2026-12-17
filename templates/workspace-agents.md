@@ -12,9 +12,10 @@ This directory is a **gw workspace**. Each task runs in its own **session**: one
 |---|---|
 | You were launched inside `.worktrees/<WT-id>/` and the work is finished | `/done` (Codex: `$gw-done`). Use `/df` to skip the gate. |
 | You were launched inside a session and the work should be thrown away | `/abort` (`$gw-abort`). It never discards unlanded work without the user's OK. |
-| You're at the workspace root and want to run one or more tasks in isolated sessions (in parallel, or delegated to subagents) without leaving this conversation | `/gw-sessions` (`$gw-sessions`). It covers `start --prompt … --name … --json`, `status --json`, `done <id> --in-agent`, `abort <id> --in-agent`, and `ready --json`. |
+| You're at the workspace root and want to run one or more tasks in isolated sessions (in parallel, or delegated to subagents) without leaving this conversation | `/gw-sessions` (`$gw-sessions`). It covers `start --prompt … --name … --json`, `wait --json`, `answer`, `status --json`, `done <id> --in-agent`, `abort <id> --in-agent`, and `preflight --json`. |
+| You were started with a task by another agent (a lead) | End every stop with `gw submit` (finished), `gw ask "<question>"` or `gw fail "<reason>"`. Never land; the lead does. |
 | Inside Herdr (`HERDR_ENV=1`), the user wants a task handed to its own agent in a separate tab they can watch | `/gw-sessions` with `start --herdr … --json`: it opens the session in a new Herdr tab, launches the agent there with the prompt as its brief, and returns the tab and pane ids. |
-| "Is everything landed? Safe to deploy?" | `/ready` (`$gw-ready`), or `gw ready --json` |
+| "Is everything landed? Safe to deploy?" | `/ready` (`$gw-ready`), or `gw preflight --json` |
 | "What happened here? What landed, what failed, who waited?" | `gw log` (`--since 24h`, `--session WT-id`, `--json`): the workspace's history, newest last |
 | A job needs this machine to itself (timing runs), or is heavy (builds), or needs one device (the graphics card) | `gw run --alone -- <cmd>`, `gw run --shared -- <cmd>`, `gw run --use card -- <cmd>`: it waits for its turn and starts the moment the machine allows. Never wait by hand (sleeps, load average, looking for process names). `gw status` shows who holds the machine and who waits. |
 

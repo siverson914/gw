@@ -12,6 +12,12 @@
  *                                                  pr, gate (passed|skipped), duration_ms
  *   fail    `gw done` stopped                      error
  *   abort   `gw abort` discarded the session       unlanded
+ *   submit  `gw submit`: gate green, ready to land heads {repo: sha}, bases {repo: origin sha}, checks, note
+ *   ask     `gw ask`: the builder has a question   question, heads
+ *   giveup  `gw fail`: the builder cannot finish   reason, heads
+ *   answer  `gw answer`: the lead answered         text, delivered (herdr|no)
+ *   review  `gw review`: a review pass ended       verdict (pass|fail), text
+ * The last five move a task through its states (lib/tasks.ts).
  *
  * Every line: { v, uid, at, machine, workspace, session, event, details }. Append-only:
  * each event is one append of one line, so concurrent gw processes never interleave a
@@ -25,7 +31,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-export const EVENT_KINDS = ['start', 'gate', 'turn', 'land', 'fail', 'abort'] as const;
+export const EVENT_KINDS = ['start', 'gate', 'turn', 'land', 'fail', 'abort', 'submit', 'ask', 'giveup', 'answer', 'review'] as const;
 export type EventKind = typeof EVENT_KINDS[number];
 
 export interface GwEvent {
@@ -150,6 +156,16 @@ export function describeEvent(e: GwEvent): string {
       return `done FAILED: ${s('error').split('\n')[0]}`;
     case 'abort':
       return 'aborted';
+    case 'submit':
+      return `submitted: gate green${Array.isArray(d.checks) && d.checks.length ? `, ${d.checks.length} check(s) passed` : ''}${s('note') ? `: ${s('note')}` : ''}`;
+    case 'ask':
+      return `asked: ${s('question')}`;
+    case 'giveup':
+      return `gave up: ${s('reason')}`;
+    case 'answer':
+      return `answered${d.delivered === 'herdr' ? '' : ' (not delivered)'}: ${s('text')}`;
+    case 'review':
+      return `review ${d.verdict === 'pass' ? 'passed' : 'failed'}${s('text') ? `: ${s('text')}` : ''}`;
     default:
       return e.event;
   }

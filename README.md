@@ -115,7 +115,13 @@ so `git log --format='%(trailers:key=Gw-Session,valueonly)'` leads from any comm
 | `gw start --herdr [--no-herdr]` | Inside [Herdr](https://herdr.dev): open the session in a new tab of the current Herdr workspace (label = session id, cwd = session dir) and launch the agent there with the same agent, model, effort, resume flags, and prompt as a normal start. Your pane keeps focus and your shell doesn't move. Prints the session id and tab id, tab-separated (with `--json`, the usual record plus `herdr: {workspace, tab, pane}`). Outside Herdr it fails rather than launching in place. `"herdr": true` in `gw.config.json` makes it the default inside Herdr; `--no-herdr` launches in place anyway. |
 | `gw start --prompt "…" --name slug --json` | Scripted start for agents: no prompt box, no namer, no `cd`, no launch — prints `{id, dir, branch, repos[], agent, …}`. `--no-launch` alone prints just the dir. See [Driving gw from an agent](#driving-gw-from-an-agent). |
 | `gw status [WT-id] [--json]` | Every session (or the one named): branch, uncommitted/untracked, ahead/behind, and its size per repo and in total (files, lines added and deleted vs the merge base, new files included, areas touched, whether a test file changed: a fact, not a verdict). Then this machine's turns. `--json` adds per-session unlanded work, idle time, `size`, and, for sessions opened with `--herdr`, the Herdr tab and pane and whether it is still open, plus `turns`. Re-links node_modules farms whose canonical install changed (a session named: all of its farms). Outside a workspace it shows the turns only. |
-| `gw ready [--json]` | Safe to deploy? No session holds unlanded work, every checkout sits exactly on `origin/<base>` (fast-forwarded where it can be). Exit 0 = a deploy ships exactly what landed. It also removes sessions with nothing to land that have been idle 2 days (not one whose Herdr tab is open, nor the one it runs in), listed as `removed`. |
+| `gw submit [--note text]` | Run by the agent in a session when it is finished: commit, merge `origin/<base>` in, run the gates and the task's checks, then record a `submit` (the heads it gated) instead of landing. See [Tasks](#tasks-how-a-session-ends-and-who-lands-it). |
+| `gw ask "<question>"`, `gw fail "<reason>"` | Run by the agent in a session: it stops with a question, or because it cannot finish. |
+| `gw answer <WT-id> "<text>"` | The lead answers (or re-briefs): the text goes to the session's agent as its next prompt through its Herdr pane (`--no-deliver`: only record it). |
+| `gw review <WT-id> pass\|fail ["<why>"]` | A review pass on a submitted task: `pass` makes it ready to land; `fail` sends the findings to its agent and puts it back to working. |
+| `gw wait [WT-id…] [--timeout 30m] [--after time] [--json]` | Block until a watched task (default: every open session) changes state, or its agent stops without an outcome, is blocked, or loses its pane; or the timeout (at most 4h). |
+| `gw land [WT-id] …` | The same as `gw done`, under the name the lead uses. It reuses the gate of a submit that is still current (same heads, nothing uncommitted, `origin/<base>` unmoved). |
+| `gw preflight [--json]` (or `gw ready`) | Safe to deploy? No session holds unlanded work, every checkout sits exactly on `origin/<base>` (fast-forwarded where it can be). Exit 0 = a deploy ships exactly what landed. It also removes sessions with nothing to land that have been idle 2 days (not one whose Herdr tab is open, nor the one it runs in), listed as `removed`. |
 | `gw run [--alone\|--shared] [--use name]… [--why text] -- <cmd>` | Wait for a turn on this machine, run the command, give the turn up when it ends, crash included. See [Machine turns](#machine-turns-gw-run). |
 | `gw log [--since 24h\|7d\|date] [--session WT-id] [--json]` | The workspace's history, newest last, from its [event log](#the-event-log-gw-log): sessions started, gates passed and failed (with how long they took), turns waited for and held, lands (repos, commits, the pushed sha), failed `done`s and aborts, each with its time and machine. `--session` takes the id or its short form (`WT-071`); `--json` prints the events as logged. |
 | `gw --version` | gw's version (also in `gw status --json` as `gw.version`), so a tool that drives gw can tell when a machine's gw is too old. |
@@ -171,9 +177,10 @@ which agent authored the changes.
 gw start --prompt "fix the retry bug" --name retry-fix --json   # → {"id":"WT-012-retry-fix","dir":…,"repos":[…]}
 #   …edit files under dir by absolute path, or hand dir to a subagent…
 gw status --json                                                 # per-session unlanded work, idle time
-gw done WT-012-retry-fix --in-agent -m "fix(api): …"             # land by id, from the workspace root
+gw wait WT-012 --json --timeout 30m                              # returns when it submits, asks, fails or stalls
+gw land WT-012-retry-fix --in-agent -m "fix(api): …"             # land by id, from the workspace root
 gw abort WT-013 --in-agent                                       # refuses unlanded work without --yes
-gw ready --json                                                  # {"ready": true, …}, exit 0 = safe to deploy
+gw preflight --json                                              # {"ready": true, …}, exit 0 = safe to deploy
 ```
 
 Agents learn this without being told: `gw setup` keeps a short **gw guidance block** in the workspace root's `CLAUDE.md` and `AGENTS.md`, from [`templates/workspace-agents.md`](templates/workspace-agents.md). It explains what a session is, the "canonical checkouts are read-only" rule, and which of `/done`, `/abort`, `/gw-sessions`, `/ready` to use when. The block sits between `<!-- gw:begin -->` / `<!-- gw:end -->` markers. Re-running `gw setup` refreshes it and leaves the rest of the file alone. Agents working on gw itself should read [`AGENTS.md`](AGENTS.md).
@@ -190,6 +197,22 @@ gw start --herdr --agent claude --prompt "$(cat brief.md)" --name retry-fix --js
 The agent starts in a new, unfocused Herdr tab named after the session. The prompt goes over through a mode-600 file in the session dir (`.gw-launch`, removed once read), not typed into the pane, so multi-line text, quotes and `$` arrive intact. The only thing typed into the tab is `sh <gw>/gw-launch.sh <file>`, so the tab's shell doesn't need the `gw` function. gw types it only once the new shell has drawn its prompt and nothing from its rc is still running (it gives up waiting after 10s and sends it anyway, with a warning). `/gw-sessions` teaches agents this flow, including following the tab's agent with `herdr agent wait`/`read` on the returned pane id. Land or discard it later by id, as above. `herdr: true` in config never applies to `--json` or `--no-launch` starts, so orchestration scripts keep driving their own sessions unless they ask for a tab.
 
 Without a terminal, the `gw` shell function never `cd`s or launches. It creates the worktrees and prints where they are, so an agent's persistent shell isn't moved into a new worktree. When sourced, `gw.sh` also exports `GW_HOME`. That keeps `gw` working in shells that rebuild functions from a snapshot, such as Claude Code's Bash tool. (`gw setup --check` checks this. If it's missing, open a new shell and restart the agent.)
+
+## Tasks: how a session ends and who lands it
+
+A session started with a task (`--prompt`) is a **task**, and it moves through states that gw folds from its [event log](#the-event-log-gw-log); nothing else stores them. The design is in [`docs/spec-task-flow.md`](docs/spec-task-flow.md).
+
+| State | Means | Control stage | Next |
+|---|---|---|---|
+| `working` | the agent is on it | working | agent |
+| `asking` | `gw ask`: it needs a decision | waiting | lead |
+| `failed` | `gw fail`: it cannot finish | waiting | lead |
+| `blocked`, `stalled` | its agent waits on a permission prompt, or stopped without saying (seen by `gw wait` through Herdr) | waiting | lead |
+| `submitted` | `gw submit`: gate and checks green at the recorded heads | review | reviewer |
+| `ready` | `gw review … pass` | ready | lead |
+| `landed`, `closed` | landed, or aborted | landed, closed | |
+
+The agent says only how it ended, through a verb gw checks: `gw submit` (it runs the gate, so "finished" is a fact), `gw ask`, `gw fail`. Every seeded prompt tells it so, with the task's acceptance criteria: `gw start --accept "<text>"` for criteria a reviewer judges, `--accept-cmd "<command>"` for checks `gw submit` runs from the session folder (each must exit 0). A change after a submit puts the task back to `working`. The lead follows with `gw wait`, answers with `gw answer`, and lands with `gw land`, which skips the gate when the submit is still current. `gw status` shows each session's state (`task` in `--json`).
 
 ## Machine turns: `gw run`
 

@@ -1,6 +1,6 @@
 # Spec: how a task flows, and the verbs that move it
 
-**Status:** proposal, nothing built. **Date:** 2026-12-16. Written against gw 0096b0a and Control 8b8765f.
+**Status:** phase 1 built (gw 0.3.0); phases 2 to 4 proposed. **Date:** 2026-12-16. Written against gw 0096b0a and Control 8b8765f.
 Replaces the `gw report` / `gw wait` draft that came from the Frag lead.
 
 ## Why
@@ -70,7 +70,7 @@ gw and Control use one vocabulary and Control stops inferring stages on its own.
 | `gw abort <id>` | lead, person | any before `landed` | `closed` | as now |
 | `gw wait [<id>...] --json [--timeout 30m]` | lead, bot | | | blocks until any watched task changes state, or the timeout. Returns id, state, text, and whether the submit is still current |
 | `gw status`, `gw log`, `gw run` | anyone | | | as now; `status` shows each task's state |
-| `gw deployable` | deployer | | | today's `gw ready`, renamed so "ready" means one thing |
+| `gw preflight` | deployer | | | today's `gw ready`, renamed so "ready" means one thing (`ready` stays as an alias: Control's agent runs it) |
 
 Automatic transitions, made by hooks or gw itself:
 
@@ -101,6 +101,29 @@ The hooks, one small script (`hooks/session.mjs`, plain JS like `guard.mjs`):
 - **UserPromptSubmit**: back to `working`.
 
 Agents with no Stop hook (Codex): the two lines in `wrapPrompt`, and `stalled` from the quiet check.
+
+## Acceptance criteria
+
+`gw start --accept "<text>"` (criteria a reviewer judges) and `--accept-cmd "<command>"` (checks),
+both repeatable, kept in the session's `.gw-session.json` and seeded into the prompt under
+"done when". `gw submit` runs every check from the session folder after the gates; each must exit 0,
+or nothing is submitted. A later phase can let a project name holdout checks (below).
+
+## Built in phase 1, as specified, with these choices
+
+- The builder's `gw fail` is logged as event `giveup`: `fail` already names a land that stopped.
+- `gw land` is `gw done` under the lead's name; a person working alone keeps `/done`.
+- `blocked` and `stalled` come from Herdr in phase 1 (`gw wait` asks `herdr agent get` for the
+  session's pane: blocked, idle twice in a row with no outcome, or the pane gone). Hooks add them
+  in phase 2 for agents outside Herdr.
+- No land queue yet: lands already take each repo's land lock.
+
+## Later: messages that wait for the agent
+
+A lead's answer reaches the agent only through its Herdr pane today. Gas Town keeps messages for a
+worker until it is ready to read them (injected at its next prompt). A per-session inbox that the
+UserPromptSubmit or Stop hook reads would make `gw answer` work for agents outside Herdr and
+for an agent that is mid-turn. Not planned yet.
 
 ## Borrowed from other factories
 

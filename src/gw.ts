@@ -3,7 +3,7 @@
  * with a safe one-shot land, a deploy-readiness check, and one queue per machine for
  * work that must not overlap.
  *
- * Eight commands. The `gw()` shell function in gw.sh does what a child process can't
+ * The commands. The `gw()` shell function in gw.sh does what a child process can't
  * (cd the shell, launch the interactive agent); this script does all the git, gate and
  * queue work and writes ONE directive line to the file named by $GW_OUT.
  *
@@ -18,7 +18,12 @@
  *               All gates run before any merge, so one red gate lands nothing.
  *   gw abort    discard a session; <base> is never touched.
  *   gw status   every session (repos, size, Herdr tab) and this machine's turns.
- *   gw ready    safe to deploy? Nothing unlanded, every checkout exactly origin/<base>
+ *   gw submit   (the agent in a session) gate and check, then record a submit: finished.
+ *   gw ask / gw fail   (the agent) stop with a question / because it cannot finish.
+ *   gw answer / gw review / gw wait   (the lead) answer, judge a submit, block until a
+ *               task changes state (lib/tasks.ts; docs/spec-task-flow.md).
+ *   gw land     the same as gw done; reuses a still-current submit's gate.
+ *   gw preflight (also gw ready) safe to deploy? Nothing unlanded, every checkout exactly origin/<base>
  *               (fast-forwarded where it can be). Removes sessions idle 2 days with
  *               nothing to land.
  *   gw run      wait for a turn on this machine (--alone / --shared, --use <resource>),
@@ -49,7 +54,8 @@ import {
 } from './lib/worktrees.js';
 import { promptBox } from './lib/prompt-box.js';
 import { acquire, release, recordJob, listTurns, turnLine, whereIs, type Held, type TurnMode, type TurnRequest, type TurnView } from './lib/turns.js';
-import { makeEvent, appendEvent, eventsFile, readEvents, parseSince, sessionMatches, logLine, type EventKind, type GwEvent } from './lib/events.js';
+import { makeEvent, appendEvent, eventsFile, readEvents, parseSince, sessionMatches, logLine, clock, type EventKind, type GwEvent } from './lib/events.js';
+import { foldTask, STAGE, NEXT, STATE_EVENTS, type Task, type TaskState } from './lib/tasks.js';
 import {
   loadWorkspace, hexAnsi, CONFIG_NAME,
   DEFAULT_LAUNCHER, DEFAULT_NAMER, DEFAULT_BRAND,
@@ -210,19 +216,30 @@ const b64 = (s: string): string => Buffer.from(s, 'utf-8').toString('base64');
 // FROM the prompt and shown in the agent's terminal tab; without this framing, agents
 // sometimes read the name (say "fix-login-bug") as an instruction ("fix it") and skip the
 // scoping in the real message (which might be "investigate, only fix if it's a real bug").
-// The user's text rides verbatim below a fence so it's unmistakably THE task. Only used when
-// there's a seed prompt — a plain (promptless) session is launched without any wrapper.
-function wrapPrompt(id: string, prompt: string): string {
-  return [
+// It also says how a task ends (docs/spec-task-flow.md): every stop ends with gw submit,
+// gw ask or gw fail, and the lead lands. The acceptance criteria and checks given to
+// `gw start --accept/--accept-cmd` follow. The user's text rides verbatim, last, below a
+// fence, so it's unmistakably THE task. Only used when there's a seed prompt: a plain
+// (promptless) session is launched without any wrapper.
+function wrapPrompt(id: string, prompt: string, accept: string[] = [], checks: string[] = []): string {
+  const lines = [
     `You're in an isolated git worktree for one of several parallel sessions, labeled "${id}".`,
     'That label is only a short tag to tell sessions apart at a glance. It was auto-generated',
-    "from the task and is NOT an instruction — it may be vague, narrow, or wrong, so don't act",
-    'on it. Your task is exactly the message below the line: follow its wording and scope (if it',
-    "says investigate, investigate — don't assume a fix is wanted unless it asks for one).",
+    "from the task and is NOT an instruction: it may be vague, narrow, or wrong, so don't act",
+    'on it. Your task is exactly the message below the task line: follow its wording and scope',
+    "(if it says investigate, investigate; don't assume a fix is wanted unless it asks for one).",
     '',
-    '─── task ───',
-    prompt,
-  ].join('\n');
+    'End every stop with exactly one of these, run in your shell:',
+    '  gw submit             finished: it commits, runs the gate and the checks below; if it fails, fix and run it again',
+    '  gw ask "<question>"   you need a decision before you can go on',
+    '  gw fail "<reason>"    you cannot finish',
+    'Then stop and wait. Do not land, merge or push: the lead does that.',
+  ];
+  if (accept.length || checks.length) {
+    lines.push('', '─── done when ───', ...accept.map((a) => `- ${a}`), ...checks.map((c) => `- \`${c}\` passes (gw submit runs it)`));
+  }
+  lines.push('', '─── task ───', prompt);
+  return lines.join('\n');
 }
 
 // Agents record MCP-server approval per absolute project path, so every fresh session
@@ -365,15 +382,23 @@ function writeSessionAgent(id: string, selected: SessionAgent): void {
 // worktrees (Gipity Control). Lives in the session folder, outside every repo,
 // so `git add -A` in a worktree never picks it up. The owner is the agent tab
 // that ran `gw start`: its Herdr pane and Claude session, from its environment.
-function writeSessionMarker(id: string, name: string, prompt: string, launch: string): void {
+function writeSessionMarker(id: string, name: string, prompt: string, launch: string, accept: string[] = [], checks: string[] = []): void {
   const marker = {
-    id, name, prompt: prompt.slice(0, 2000), started_at: new Date().toISOString(), launch,
+    id, name, prompt: prompt.slice(0, 2000), started_at: new Date().toISOString(), launch, accept, checks,
     owner: {
       herdr_pane_id: process.env.HERDR_PANE_ID || null,
       claude_session_id: process.env.CLAUDE_CODE_SESSION_ID || null,
     },
   };
   fs.writeFileSync(path.join(sessionDir(WORKTREES_DIR, id), '.gw-session.json'), JSON.stringify(marker, null, 2) + '\n');
+}
+// The task's acceptance criteria (text) and checks (commands gw submit runs).
+function readAcceptance(id: string): { accept: string[]; checks: string[] } {
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(sessionDir(WORKTREES_DIR, id), '.gw-session.json'), 'utf-8'));
+    const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+    return { accept: list(m.accept), checks: list(m.checks) };
+  } catch { return { accept: [], checks: [] }; }
 }
 function readSessionAgent(id: string): SessionAgent {
   try {
@@ -601,15 +626,16 @@ async function cmdStart(flags: Flags): Promise<void> {
   await assertIsolatedSession(WORKTREES_DIR, id, REPO_KEYS);
   const selected: SessionAgent = { agent: agentKey, model: model ?? null, effort };
   writeSessionAgent(id, selected);
-  writeSessionMarker(id, slug, prompt, herdr ? 'herdr' : noLaunch(flags) ? 'scripted' : 'terminal');
+  writeSessionMarker(id, slug, prompt, herdr ? 'herdr' : noLaunch(flags) ? 'scripted' : 'terminal', flags.accept, flags.acceptCmds);
   const desc = describeSelection(selected);
   log(`started ${id} (gw/${id}) across ${REPO_KEYS.join(', ')} with ${agentKey}${desc ? ` on ${desc}` : ''}`);
   if (agentKey === 'claude') seedMcpApproval(sessionDir(WORKTREES_DIR, id));
   const launcher = launchArgv(agent, agent.launcher, selected);
-  record('start', id, { title: slug, number: claim.n, claimed: claim.via, ...(claim.reason ? { claim_note: claim.reason } : {}), dir: sessionDir(WORKTREES_DIR, id), repos: REPO_KEYS, agent: agentKey, model: model ?? null, launch: herdr ? 'herdr' : noLaunch(flags) ? 'scripted' : 'terminal' });
+  record('start', id, { ...(flags.accept.length || flags.acceptCmds.length ? { accept: flags.accept, checks: flags.acceptCmds } : {}), title: slug, number: claim.n, claimed: claim.via, ...(claim.reason ? { claim_note: claim.reason } : {}), dir: sessionDir(WORKTREES_DIR, id), repos: REPO_KEYS, agent: agentKey, model: model ?? null, launch: herdr ? 'herdr' : noLaunch(flags) ? 'scripted' : 'terminal' });
   if (noLaunch(flags)) { reportSession(flags, id, selected, launcher, false); return; }
-  if (herdr) { launchInHerdr(flags, id, selected, launcher, prompt ? wrapPrompt(id, prompt) : '', false); return; }
-  emit('CD_AND_LAUNCH', sessionDir(WORKTREES_DIR, id), prompt ? b64(wrapPrompt(id, prompt)) : '', b64(launcher.join('\n')));
+  const seed = prompt ? wrapPrompt(id, prompt, flags.accept, flags.acceptCmds) : '';
+  if (herdr) { launchInHerdr(flags, id, selected, launcher, seed, false); return; }
+  emit('CD_AND_LAUNCH', sessionDir(WORKTREES_DIR, id), seed ? b64(seed) : '', b64(launcher.join('\n')));
 }
 
 // Resolve which session a `done`/`abort` acts on: an explicit positional session-id wins,
@@ -635,15 +661,19 @@ function fmtMs(ms: number): string {
   return ms >= 60_000 ? `${+(ms / 60_000).toFixed(1)}m` : `${+(ms / 1000).toFixed(1)}s`;
 }
 
-async function cmdDone(flags: Flags): Promise<void> {
+// `gw land` (and `gw done`, the same): gate and land. `gw submit`: the same steps up to
+// and including the gates, then record a `submit` event instead of landing: the heads it
+// gated, origin/<base> per repo, the checks. A land that finds that submit still current
+// (same heads, nothing uncommitted, origin/<base> unmoved) lands without gating again.
+async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<void> {
   const session = resolveSession(flags);
-  if (!session) die('no gw session: run /done from inside a session worktree, or pass the session id (gw done WT-NNN).');
+  if (!session) die(`no gw session: run ${mode === 'submit' ? 'gw submit' : '/done'} from inside a session worktree, or pass the session id (gw ${mode} WT-NNN).`);
   const branch = `gw/${session}`;
 
   // `--show`: read-only preview of what would land, per repo, so the /done skill can
   // compose a real commit message. Nothing is staged permanently, gated, or merged.
   if (flags.show) return showSessionDiff(session, branch);
-  if (!flags.dryRun) landing = session; // any die() from here on fires the `fail` hook
+  if (!flags.dryRun && mode === 'land') landing = session; // any die() from here on fires the `fail` hook
 
   // Reap any ephemeral land worktrees a crashed `gw done` left behind, in every repo.
   for (const repo of REPO_KEYS) await sweepLandTmp(REPOS[repo].dir);
@@ -703,6 +733,7 @@ async function cmdDone(flags: Flags): Promise<void> {
     }
   }
 
+  if (!pending.length && mode === 'submit') die(`nothing to submit in ${session}: no changes against origin/<base>.`);
   if (!pending.length) {
     log(`nothing to merge in ${session}.`);
     await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
@@ -725,7 +756,9 @@ async function cmdDone(flags: Flags): Promise<void> {
   };
   const logTimings = () => log(`timings: ${timings.join(', ')} (total ${fmtMs(Date.now() - startedAt)})`);
 
-  if (!flags.noSync) {
+  const reuse = mode === 'land' && !flags.noCheck ? await currentSubmit(session, pending) : null;
+  if (reuse) log(`reusing the gate gw submit ran at ${clock(reuse.submitAt!)}: nothing has changed since`);
+  if (!flags.noSync && !reuse) {
     await timed('sync', async () => {
       await syncPending(pending);
       await syncUnchanged(session, branch, pending);
@@ -734,7 +767,7 @@ async function cmdDone(flags: Flags): Promise<void> {
   // Re-sync the session's node_modules farms with the canonical install before the
   // gate: a dependency landed (and installed in canonical) since this session
   // started is otherwise missing from the worktree and the gate fails on it.
-  logRelink(session, relinkSession(WORKTREES_DIR, session));
+  if (!reuse) logRelink(session, relinkSession(WORKTREES_DIR, session));
 
   // 3. Gate ALL changed repos first — one red gate stops everything, nothing merged.
   // Gates take a turn in this machine's queue (lib/turns.ts): a shared turn, so they
@@ -753,7 +786,8 @@ async function cmdDone(flags: Flags): Promise<void> {
       return fn();
     }, (blocking) => log(`[${label}] gate waiting for its turn on this machine, behind:\n    ${blocking.join('\n    ')}`));
   const repoLocked = <T>(repo: string, fn: () => Promise<T>): Promise<T> => perRepo ? turnFor([`gate:${wsName}/${repo}`], repo, fn) : fn();
-  if (!flags.noCheck) {
+  const checkResults: Array<{ cmd: string; ok: boolean; duration_ms: number }> = [];
+  if (!flags.noCheck && !reuse) {
     const runGates = async () => {
       for (const p of pending) {
         const base = REPOS[p.repo].base;
@@ -823,11 +857,37 @@ async function cmdDone(flags: Flags): Promise<void> {
           log(`[${sg.repo}] session gate passed.`);
         }
       }
+
+      // The task's own checks (gw start --accept-cmd), run from the session folder, so a
+      // check can reach every repo. Each must pass, like a gate.
+      for (const cmd of readAcceptance(session).checks) {
+        log(`check: ${cmd} ...`);
+        const t0 = Date.now();
+        const c = await run('bash', ['-c', cmd], { cwd: sessionDir(WORKTREES_DIR, session), timeoutMs: gateTimeoutMs(), onStdout: (s) => process.stderr.write(s) });
+        const ok = !c.timedOut && c.code === 0;
+        checkResults.push({ cmd, ok, duration_ms: Date.now() - t0 });
+        record('gate', session, { repo: '', gate: 'check', cmd, ok, exit: c.code, timed_out: c.timedOut, duration_ms: Date.now() - t0 });
+        if (!ok) die(`check ${c.timedOut ? 'TIMED OUT' : `failed (exit ${c.code})`}: ${cmd}\nNothing was ${mode === 'submit' ? 'submitted' : 'merged'}.`);
+        log('check passed.');
+      }
     };
     if (perRepo) await runGates();
     else await turnFor(WS.gateLock === 'none' ? [] : [`gate:${wsName}`], wsName, runGates);
   }
 
+  if (mode === 'submit' && !flags.dryRun) {
+    const bases: Record<string, string> = {};
+    for (const p of pending) bases[p.repo] = await gitOut(p.wt, ['rev-parse', `origin/${REPOS[p.repo].base}`]);
+    const acc = readAcceptance(session);
+    record('submit', session, {
+      heads: await sessionHeads(session), bases, repos: pending.map((p) => p.repo), checks: checkResults,
+      accept: acc.accept, note: flags.note, gate: flags.noCheck ? 'skipped' : 'passed', duration_ms: Date.now() - startedAt,
+    });
+    logTimings();
+    log(`${session} submitted${flags.noCheck ? ' (gate skipped)' : ': gate green'} at ${pending.map((p) => p.repo).join(', ')}. Stop here: the lead lands it (gw land ${session}).`);
+    emit('NONE');
+    return;
+  }
   if (flags.dryRun) {
     for (const p of pending) log(`[dry-run] would ${flags.pr ? 'open a PR for' : `squash-merge ${p.branch} -> ${REPOS[p.repo].base} in`} ${p.repo}`);
     return finishCd(flags);
@@ -851,6 +911,212 @@ async function cmdDone(flags: Flags): Promise<void> {
   }
   if (failed.length) die(`did NOT land:\n  ${failed.join('\n  ')}\n(any repos listed above as landed are already done; ${session} kept for the rest.)`);
   return finishCd(flags);
+}
+
+// ── tasks: states, and the builder's and lead's verbs (docs/spec-task-flow.md) ──
+
+/** Each repo worktree's HEAD in this session. */
+async function sessionHeads(session: string): Promise<Record<string, string>> {
+  const heads: Record<string, string> = {};
+  for (const repo of REPO_KEYS) {
+    const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
+    if (fs.existsSync(path.join(wt, '.git'))) heads[repo] = await gitOut(wt, ['rev-parse', 'HEAD']);
+  }
+  return heads;
+}
+/** Whether any worktree of the session has changes `git add -A` would pick up (the
+ *  linked deps and env, which never land, aside). */
+async function sessionChanged(session: string): Promise<boolean> {
+  for (const repo of REPO_KEYS) {
+    const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
+    if (!fs.existsSync(path.join(wt, '.git'))) continue;
+    const links = REPOS[repo].linkPaths;
+    for (const line of (await gitOut(wt, ['status', '--porcelain'])).split('\n').filter(Boolean)) {
+      const p = line.slice(3).replace(/\/$/, '');
+      if (!links.some((l) => p === l || p.startsWith(`${l}/`))) return true;
+    }
+  }
+  return false;
+}
+/** A task's state: folded from the log, and a submit that no longer matches the
+ *  worktrees (new commits, uncommitted changes) is back to working. */
+async function taskOf(session: string, events: GwEvent[] = readEvents(REPO_ROOT)): Promise<Task> {
+  const t = foldTask(session, events);
+  if ((t.state === 'submitted' || t.state === 'ready') && fs.existsSync(sessionDir(WORKTREES_DIR, session))) {
+    const heads = await sessionHeads(session);
+    const moved = Object.entries(heads).some(([repo, sha]) => t.heads[repo] !== undefined && t.heads[repo] !== sha);
+    if (moved || (await sessionChanged(session))) {
+      return { ...t, state: 'working', text: 'changed since gw submit', heads: {}, bases: {}, submitAt: null, gated: false };
+    }
+  }
+  return t;
+}
+/** The submit a land may reuse: current, gated, covering every repo to land, and
+ *  origin/<base> where it was. null otherwise (the land gates again). */
+async function currentSubmit(session: string, pending: Pending[]): Promise<Task | null> {
+  const t = await taskOf(session);
+  if ((t.state !== 'submitted' && t.state !== 'ready') || !t.gated) return null;
+  for (const p of pending) {
+    const base = REPOS[p.repo].base;
+    if (!t.heads[p.repo] || t.heads[p.repo] !== await gitOut(p.wt, ['rev-parse', 'HEAD'])) return null;
+    await git(p.wt, ['fetch', 'origin', base]);
+    if (t.bases[p.repo] !== await gitOut(p.wt, ['rev-parse', `origin/${base}`])) return null;
+  }
+  return t;
+}
+
+/** The session a builder's verb is about, and its text: a leading id names the session
+ *  (from the root); otherwise the session is the one the cwd is in. */
+function sessionAndText(flags: Flags, verb: string): { session: string; text: string } {
+  const words = [...flags.positionals];
+  let session: string | null = null;
+  const first = words[0] ? parseId(words[0]) : null;
+  if (first) {
+    const hit = listSessions(WORKTREES_DIR).find((s) => parseId(s) === first);
+    if (hit) { session = hit; words.shift(); }
+  }
+  session ??= resolveSessionFromCwd(WORKTREES_DIR, process.cwd());
+  if (!session) die(`no gw session: run gw ${verb} inside a session worktree, or pass the session id first.`);
+  const text = words.join(' ').trim();
+  return { session, text };
+}
+
+// `gw ask "<question>"` and `gw fail "<reason>"`: the builder stops with a question,
+// or because it cannot finish. Both need the text; both record the heads they saw.
+async function cmdOutcome(flags: Flags, kind: 'ask' | 'giveup'): Promise<void> {
+  const verb = kind === 'ask' ? 'ask' : 'fail';
+  const { session, text } = sessionAndText(flags, verb);
+  if (!text) die(`gw ${verb} needs ${kind === 'ask' ? 'the question' : 'the reason'}: gw ${verb} "<text>"`);
+  const t = await taskOf(session);
+  if (t.state === 'landed' || t.state === 'closed') die(`${session} is ${t.state}.`);
+  record(kind, session, { [kind === 'ask' ? 'question' : 'reason']: text, heads: await sessionHeads(session) });
+  log(kind === 'ask' ? `${session} asked. Stop now; the answer comes as your next prompt.` : `${session} marked failed. Stop now; the lead decides what happens next.`);
+  emit('NONE');
+}
+
+// Hand text to a session's agent as its next prompt, through its Herdr pane. 'no' when
+// there is no pane, or herdr could not take it: the caller then passes it on itself.
+function deliver(session: string, text: string): 'herdr' | 'no' {
+  const t = readSessionHerdr(session);
+  if (!t) return 'no';
+  const r = spawnSync(process.env.GW_HERDR_BIN || 'herdr', ['agent', 'prompt', t.pane, text], { encoding: 'utf-8' });
+  return !r.error && r.status === 0 ? 'herdr' : 'no';
+}
+
+// `gw answer <id> "<text>"`: the lead answers a question (or re-briefs a failed or
+// stalled task). The text goes to the agent as its next prompt; the task is working.
+async function cmdAnswer(flags: Flags): Promise<void> {
+  const { session, text } = sessionAndText(flags, 'answer');
+  if (!text) die('gw answer needs the text: gw answer <WT-id> "<text>"');
+  const t = await taskOf(session);
+  if (t.state === 'landed' || t.state === 'closed') die(`${session} is ${t.state}.`);
+  const delivered = flags.noDeliver ? 'no' : deliver(session, text);
+  record('answer', session, { text, delivered, was: t.state });
+  log(delivered === 'herdr' ? `answer sent to ${session}'s agent.` : `answer recorded for ${session}; no Herdr pane took it, so pass it to the agent yourself.`);
+  emit('NONE');
+}
+
+// `gw review <id> pass|fail ["<why>"]`: a review pass on a submitted task. pass: ready
+// to land. fail: back to working, and the findings go to the agent like an answer.
+async function cmdReview(flags: Flags): Promise<void> {
+  const { session, text: rest } = sessionAndText(flags, 'review');
+  const [verdict, ...why] = rest.split(' ');
+  if (verdict !== 'pass' && verdict !== 'fail') die('gw review <WT-id> pass|fail ["<why>"]');
+  const text = why.join(' ').trim();
+  if (verdict === 'fail' && !text) die('a failed review needs the findings: gw review <WT-id> fail "<what to fix>"');
+  const t = await taskOf(session);
+  if (t.state !== 'submitted' && t.state !== 'ready') die(`${session} is ${t.state}${t.text ? ` (${t.text})` : ''}: only a submitted task is reviewed.`);
+  const delivered = verdict === 'fail' && !flags.noDeliver ? deliver(session, `Review found problems; fix them, then gw submit again:\n${text}`) : 'no';
+  record('review', session, { verdict, text, ...(verdict === 'fail' ? { delivered } : {}) });
+  log(verdict === 'pass' ? `${session} is ready to land (gw land ${session}).` : `${session} is back to working${delivered === 'herdr' ? '; the findings were sent to its agent' : '; pass the findings to its agent yourself'}.`);
+  emit('NONE');
+}
+
+/** "30m", "2h", "90s", "1500ms" in ms; null when it isn't one. */
+function parseDuration(s: string): number | null {
+  const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)$/i.exec(s.trim());
+  if (!m) return null;
+  return parseFloat(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[m[2].toLowerCase() as 'ms' | 's' | 'm' | 'h'];
+}
+
+// The agent in a session's Herdr pane: working, idle, done, blocked, unknown; 'gone'
+// when its pane no longer exists; null when there is no pane or herdr can't say.
+function paneAgent(session: string): string | null {
+  const t = readSessionHerdr(session);
+  if (!t) return null;
+  const bin = process.env.GW_HERDR_BIN || 'herdr';
+  const r = spawnSync(bin, ['agent', 'get', t.pane], { encoding: 'utf-8' });
+  if (r.error) return null;
+  if (r.status === 0) {
+    try { return JSON.parse(r.stdout)?.result?.agent?.agent_status ?? null; } catch { return null; }
+  }
+  const p = spawnSync(bin, ['pane', 'get', t.pane], { encoding: 'utf-8' });
+  return !p.error && p.status !== 0 ? 'gone' : null;
+}
+
+const WAIT_MAX_MS = 4 * 3600e3;
+// `gw wait [WT-id...] [--timeout 30m] [--after <time>] [--json]`: block until a watched
+// task changes state (a submit, ask, fail, answer, review, land or abort after --after,
+// default now), or its agent stops with no outcome (its Herdr pane idle twice in a row,
+// blocked, or gone), or the timeout. Never waits for ever. Watches every open session
+// when none is named.
+async function cmdWait(flags: Flags): Promise<void> {
+  const all = listSessions(WORKTREES_DIR);
+  const ids = flags.positionals.length
+    ? flags.positionals.map((w) => all.find((s) => s === w || parseId(s) === parseId(w)) ?? die(`no session ${w}`))
+    : all;
+  const timeoutMs = flags.timeout ? parseDuration(flags.timeout) : 30 * 60e3;
+  if (timeoutMs === null || timeoutMs <= 0) die(`--timeout takes a duration (90s, 30m, 2h), got "${flags.timeout}".`);
+  const limit = Math.min(timeoutMs, WAIT_MAX_MS);
+  const after = flags.after ? Date.parse(flags.after) : Date.now();
+  if (!Number.isFinite(after)) die(`--after takes a time (as gw wait --json prints it), got "${flags.after}".`);
+  const pollMs = parseInt(process.env.GW_WAIT_POLL_MS ?? '', 10) || 1000;
+  const paneMs = parseInt(process.env.GW_WAIT_PANE_MS ?? '', 10) || 10_000;
+  const deadline = Date.now() + limit;
+  const idleSeen = new Map<string, number>();
+  let nextPane = Date.now() + paneMs;
+  type Woke = { id: string; state: TaskState; stage: string; next: string; text: string; reason: string; at: string | null };
+  const view = (t: Task, reason: string): Woke => ({ id: t.id, state: t.state, stage: STAGE[t.state], next: NEXT[t.state], text: t.text, reason, at: t.at });
+  const finish = (woke: string, tasks: Woke[]): void => {
+    const at = new Date().toISOString();
+    if (flags.json) console.log(JSON.stringify({ woke, at, tasks }, null, 2));
+    else if (!tasks.length) console.log(`no change in ${fmtMs(limit)} (timeout)`);
+    else for (const t of tasks) console.log(`${t.id}  ${t.state}${t.text ? `: ${t.text}` : ''}  (${t.reason}; next: ${t.next || '-'})`);
+    emit('NONE');
+  };
+  if (!ids.length) { log('no open sessions to wait for.'); return finish('none', []); }
+  for (;;) {
+    const events = readEvents(REPO_ROOT);
+    const fresh = events.filter((e) => e.session && ids.includes(e.session) && STATE_EVENTS.has(e.event) && Date.parse(e.at) > after);
+    if (fresh.length) {
+      const woke: Woke[] = [];
+      for (const id of [...new Set(fresh.map((e) => e.session!))]) {
+        const last = fresh.filter((e) => e.session === id).pop()!;
+        woke.push(view(await taskOf(id, events), last.event));
+      }
+      return finish('event', woke);
+    }
+    if (Date.now() >= nextPane) {
+      nextPane = Date.now() + paneMs;
+      const stalled: Woke[] = [];
+      for (const id of ids) {
+        if (!fs.existsSync(sessionDir(WORKTREES_DIR, id))) continue;
+        const t = await taskOf(id, events);
+        if (t.state !== 'working') { idleSeen.delete(id); continue; }
+        const a = paneAgent(id);
+        if (a === 'gone') stalled.push(view({ ...t, state: 'stalled' }, 'its Herdr pane is gone'));
+        else if (a === 'blocked') stalled.push(view({ ...t, state: 'blocked' }, 'its agent is waiting on a permission prompt'));
+        else if (a === 'idle' || a === 'done') {
+          const n = (idleSeen.get(id) ?? 0) + 1;
+          idleSeen.set(id, n);
+          if (n >= 2) stalled.push(view({ ...t, state: 'stalled' }, 'its agent stopped without gw submit, ask or fail'));
+        } else idleSeen.delete(id);
+      }
+      if (stalled.length) return finish('pane', stalled);
+    }
+    if (Date.now() >= deadline) return finish('timeout', []);
+    await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
+  }
 }
 
 // Read-only: print, per changed repo, the net diff `gw done` would land (committed
@@ -1597,6 +1863,7 @@ async function cmdStatus(flags: Flags, inWorkspace: boolean): Promise<void> {
   // Cheap: only farms whose canonical install changed since they were linked. A session
   // asked for by name is relinked in full.
   for (const id of sessions) logRelink(id, relinkSession(WORKTREES_DIR, id, REPO_KEYS, { onlyStale: !flags.session }));
+  const events = readEvents(REPO_ROOT);
   if (flags.json) {
     const nowSec = Math.floor(Date.now() / 1000);
     const out = [];
@@ -1611,8 +1878,10 @@ async function cmdStatus(flags: Flags, inWorkspace: boolean): Promise<void> {
       }
       const act = await sessionActivity(id);
       const unlanded = await sessionUnlanded(id);
+      const task = await taskOf(id, events);
       out.push({
         id, dir: sessionDir(WORKTREES_DIR, id), branch: `gw/${id}`, ...readSessionAgent(id), herdr: readSessionHerdr(id),
+        task: { state: task.state, stage: STAGE[task.state], next: NEXT[task.state], text: task.text, at: task.at, submittedAt: task.submitAt }, ...readAcceptance(id),
         hasUnlandedWork: unlanded.length > 0, unlanded, startedAt: act.start, lastActivityAt: act.last,
         idleSeconds: act.last === null ? null : nowSec - act.last, repos, size: await sizeOf(id),
       });
@@ -1627,7 +1896,8 @@ async function cmdStatus(flags: Flags, inWorkspace: boolean): Promise<void> {
     const herdr = readSessionHerdr(session);
     const size = await sizeOf(session);
     const sizeNote = size.total.files ? `  ${size.total.files} file(s), +${size.total.added} -${size.total.deleted}${size.tests ? ', tests' : ''}` : '';
-    console.log(`\n${session}${sizeNote}${herdr ? `  (herdr tab ${herdr.tab}, pane ${herdr.pane}${herdr.open === false ? ', closed' : ''})` : ''}`);
+    const task = await taskOf(session, events);
+    console.log(`\n${session}${sizeNote}${herdr ? `  (herdr tab ${herdr.tab}, pane ${herdr.pane}${herdr.open === false ? ', closed' : ''})` : ''}  [${task.state}${task.text ? `: ${task.text.split('\n')[0].slice(0, 80)}` : ''}]`);
     for (const repo of REPO_KEYS) {
       const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
       if (!fs.existsSync(path.join(wt, '.git'))) continue;
@@ -1852,7 +2122,8 @@ interface Flags {
   dryRun: boolean; noCheck: boolean; check: boolean; noSync: boolean; quick: boolean; full: boolean; pr: boolean; inClaude: boolean; yes: boolean;
   echoPrompt: boolean; simulatePushReject: boolean; force: boolean;
   noContinue: boolean; new: boolean; show: boolean; help: boolean; noLaunch: boolean; json: boolean;
-  herdr: boolean; noHerdr: boolean;
+  herdr: boolean; noHerdr: boolean; noDeliver: boolean;
+  accept: string[]; acceptCmds: string[]; positionals: string[]; timeout: string; after: string; note: string;
   prompt: string | null; name: string; since: string; sessionFilter: string; version: boolean;
   message: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
   unknown: string[];
@@ -1862,7 +2133,8 @@ function parseFlags(argv: string[]): Flags {
     dryRun: false, noCheck: false, check: false, noSync: false, quick: false, full: false, pr: false, inClaude: false, yes: false,
     echoPrompt: false, simulatePushReject: false, force: false,
     noContinue: false, new: false, show: false, help: false, noLaunch: false, json: false,
-    herdr: false, noHerdr: false,
+    herdr: false, noHerdr: false, noDeliver: false,
+    accept: [], acceptCmds: [], positionals: [], timeout: '', after: '', note: '',
     prompt: null, name: '', since: '', sessionFilter: '', version: false,
     message: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', unknown: [],
   };
@@ -1885,6 +2157,12 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--json') f.json = true;
     else if (a === '--herdr') f.herdr = true;
     else if (a === '--no-herdr') f.noHerdr = true;
+    else if (a === '--no-deliver') f.noDeliver = true;
+    else if (a === '--accept') f.accept.push(argv[++i] ?? '');
+    else if (a === '--accept-cmd') f.acceptCmds.push(argv[++i] ?? '');
+    else if (a === '--timeout') f.timeout = argv[++i] ?? '';
+    else if (a === '--after') f.after = argv[++i] ?? '';
+    else if (a === '--note') f.note = argv[++i] ?? '';
     else if (a === '--prompt') f.prompt = argv[++i] ?? '';
     else if (a === '--name') f.name = argv[++i] ?? '';
     else if (a === '--since') f.since = argv[++i] ?? '';
@@ -1899,7 +2177,7 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--effort') f.effort = argv[++i] ?? '';
     else if (a === '-m' || a === '--message') f.message = argv[++i] ?? '';
     else if (a === '-h' || a === '--help') f.help = true;
-    else if (!a.startsWith('-') && !f.session) f.session = a; // positional: session-id for start(resume)/done/abort
+    else if (!a.startsWith('-')) { f.positionals.push(a); if (!f.session) f.session = a; } // positional: session-id for start(resume)/done/abort, ids and text for the task verbs
     else if (a.startsWith('-')) f.unknown.push(a); // unrecognized flag — rejected, never silently ignored
   }
   return f;
@@ -1952,7 +2230,19 @@ const HELP = `gw — Grove Workspace
   gw status [WT-id] [--json]                  every session (or one): repos, size, tab;
                                               and this machine's turns. Works anywhere
                                               (outside a workspace: the turns only)
-  gw ready [--json]                           safe to deploy? Nothing unlanded, every
+  gw submit [--note text]                     (the agent in a session) commit, gate, run
+                                              the task's checks, record it as finished;
+                                              never lands
+  gw ask "<question>" | gw fail "<reason>"    (the agent) stop with a question, or because
+                                              it cannot finish
+  gw answer <WT-id> "<text>" [--no-deliver]   (the lead) answer; sent to the agent's pane
+  gw review <WT-id> pass|fail ["<why>"]       judge a submitted task
+  gw wait [WT-id...] [--timeout 30m]          block until a task changes state, or its
+          [--after time] [--json]             agent stalls, or the timeout (max 4h)
+  gw land [WT-id] ...                         gw done; reuses a current submit's gate
+  gw start ... --accept "<text>"              acceptance criteria for the task's prompt;
+               --accept-cmd "<command>"       checks gw submit runs (both repeatable)
+  gw preflight [--json] (or gw ready)         safe to deploy? Nothing unlanded, every
                                               checkout exactly origin/<base>. Removes
                                               sessions with nothing to land, idle 2 days
   gw run [--alone|--shared] [--use name]...   wait for a turn on this machine, run the
@@ -1992,10 +2282,16 @@ const [, , sub, ...rest] = process.argv;
   bind(loadWorkspace());
   switch (sub) {
     case 'start': return cmdStart(flags);
-    case 'done': return cmdDone(flags);
+    case 'land': case 'done': return cmdDone(flags, 'land');
+    case 'submit': return cmdDone(flags, 'submit');
+    case 'ask': return cmdOutcome(flags, 'ask');
+    case 'fail': return cmdOutcome(flags, 'giveup');
+    case 'answer': return cmdAnswer(flags);
+    case 'review': return cmdReview(flags);
+    case 'wait': return cmdWait(flags);
     case 'abort': return cmdAbort(flags);
-    case 'ready': return cmdReady(flags);
+    case 'preflight': case 'ready': return cmdReady(flags); // ready: the old name, still what Control's agent runs
     case 'log': return cmdLog(flags);
-    default: die(`unknown subcommand "${sub}". use: setup | start | done | abort | status | ready | run | log`);
+    default: die(`unknown subcommand "${sub}". use: setup | start | submit | ask | fail | answer | review | wait | land | done | abort | status | preflight | run | log`);
   }
 })().catch((e) => die(e instanceof Error ? e.message : String(e)));

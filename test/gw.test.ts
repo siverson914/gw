@@ -748,7 +748,7 @@ for (const sh of ['zsh', 'bash']) {
     const dead = path.join(fx.root, '.worktrees', 'WT-009-gone');
     fs.mkdirSync(dead, { recursive: true });
     const script = `source "${gwSh}"; cd "${dead}" && rmdir "${dead}" && gw ready >/dev/null 2>&1; echo "RC=$?"; echo "PWD=$(pwd -P)"`;
-    const { GW_ROOT: _r, GW_BASE: _b, GW_CHANGED_FILES: _c, ...env } = process.env;
+    const { GW_ROOT: _r, GW_BASE: _b, GW_CHANGED_FILES: _c, GW_HOME: _h, ...env } = process.env; // the caller's GW_HOME would pick another gw
     const out = execFileSync(sh, sh === 'zsh' ? ['-f', '-c', script] : ['--norc', '-c', script], {
       cwd: fx.root, encoding: 'utf8', input: '',
       env: { ...env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
@@ -1381,4 +1381,206 @@ test('setup: --check changes nothing; outside a workspace it asks before making 
   assert.ok(fs.existsSync(path.join(ws, 'CLAUDE.md')));
   assert.strictEqual(fs.readFileSync(path.join(home, '.bashrc'), 'utf8').match(/gw\.sh/g)!.length, 1, 'the shell is wired once');
   fs.rmSync(ws, { recursive: true, force: true });
+});
+
+// ── tasks: submit, ask, fail, answer, review, wait, land (docs/spec-task-flow.md) ──
+
+const taskOf = async (fx: ReturnType<typeof makeFixture>, id: string) => {
+  const r = await gw(fx, ['status', id, '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  return JSON.parse(r.stdout).sessions[0].task as { state: string; stage: string; next: string; text: string };
+};
+const scripted = async (fx: ReturnType<typeof makeFixture>, name: string, extra: string[] = []) => {
+  const r = await gw(fx, ['start', '--prompt', `do ${name}`, '--name', name, '--json', ...extra]);
+  assert.equal(r.code, 0, r.stderr);
+  return JSON.parse(r.stdout).id as string;
+};
+
+test('start seeds how a task ends and its acceptance criteria into the prompt, the task text last', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const r = await gw(fx, ['start', '--prompt', 'add the widget', '--name', 'widget', '--accept', 'the widget is blue', '--accept-cmd', 'test -f a/widget.txt']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.directive[0], 'CD_AND_LAUNCH');
+  const prompt = Buffer.from(r.directive[2], 'base64').toString('utf8');
+  assert.match(prompt, /gw submit +finished/);
+  assert.match(prompt, /gw ask "<question>"/);
+  assert.match(prompt, /gw fail "<reason>"/);
+  assert.match(prompt, /─── done when ───\n- the widget is blue\n- `test -f a\/widget\.txt` passes/);
+  assert.ok(prompt.endsWith('─── task ───\nadd the widget'));
+  assert.ok(!prompt.includes('\u2014'), 'no em dashes in what gw tells an agent');
+  const marker = JSON.parse(fs.readFileSync(path.join(fx.sessionDir('WT-001-widget'), '.gw-session.json'), 'utf8'));
+  assert.deepEqual([marker.accept, marker.checks], [['the widget is blue'], ['test -f a/widget.txt']]);
+});
+
+test('submit gates and runs the checks without landing; land reuses that gate while nothing changed, and gates again once something did', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const count = path.join(fx.root, 'gate-runs');
+  writeConfig(fx.root, { a: { gate: ['bash', '-c', `echo run >> ${count}`] } });
+  const id = await scripted(fx, 'widget', ['--accept-cmd', 'test -f a/widget.txt']);
+  assert.equal((await taskOf(fx, id)).state, 'working');
+
+  // A failing check: not submitted.
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'other.txt'), 'x\n');
+  let r = await gw(fx, ['submit'], { cwd: fx.wt(id, 'a') });
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /check failed \(exit 1\): test -f a\/widget\.txt/);
+  assert.equal((await taskOf(fx, id)).state, 'working');
+
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'widget.txt'), 'x\n');
+  r = await gw(fx, ['submit', '--note', 'widget done'], { cwd: fx.wt(id, 'a') });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /submitted: gate green/);
+  assert.equal(git(fx.origin('a'), ['rev-list', '--count', 'main']), '1', 'submit never lands');
+  assert.deepEqual(await taskOf(fx, id).then((t) => [t.state, t.stage, t.next, t.text]), ['submitted', 'review', 'reviewer', 'widget done']);
+  const runs = () => fs.readFileSync(count, 'utf8').split('\n').filter(Boolean).length;
+  assert.equal(runs(), 2);
+
+  // A change after the submit: back to working, and land gates again.
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'late.txt'), 'x\n');
+  assert.deepEqual([(await taskOf(fx, id)).state, (await taskOf(fx, id)).text], ['working', 'changed since gw submit']);
+  r = await gw(fx, ['submit'], { cwd: fx.wt(id, 'a') });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(runs(), 3);
+
+  // Unchanged since the submit: land does not gate again.
+  r = await gw(fx, ['land', id, '-m', 'feat: widget']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /reusing the gate gw submit ran/);
+  assert.match(r.stderr, /merged \+ pushed: a/);
+  assert.equal(runs(), 3);
+  assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'feat: widget');
+  const kinds = fs.readFileSync(path.join(fx.root, '.gw', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).event);
+  assert.deepEqual(kinds.filter((k: string) => ['start', 'submit', 'land'].includes(k)), ['start', 'submit', 'submit', 'land']);
+});
+
+test('land gates again when origin/<base> moved after the submit', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const count = path.join(fx.root, 'gate-runs');
+  writeConfig(fx.root, { a: { gate: ['bash', '-c', `echo run >> ${count}`] } });
+  const id = await scripted(fx, 'moved');
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'mine.txt'), 'x\n');
+  assert.equal((await gw(fx, ['submit', id])).code, 0);
+  fs.writeFileSync(path.join(fx.co('a'), 'theirs.txt'), 'x\n');
+  git(fx.co('a'), ['add', '-A']); git(fx.co('a'), ['commit', '-q', '-m', 'theirs']); git(fx.co('a'), ['push', '-q', 'origin', 'main']);
+  const r = await gw(fx, ['land', id, '-m', 'feat: mine']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /reusing the gate/);
+  assert.equal(fs.readFileSync(count, 'utf8').split('\n').filter(Boolean).length, 2);
+});
+
+test('ask, fail, answer and review move a task through its states; each needs its text', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const id = await scripted(fx, 'states');
+  const wt = fx.wt(id, 'a');
+  assert.match((await gw(fx, ['ask'], { cwd: wt })).stderr, /needs the question/);
+
+  assert.equal((await gw(fx, ['ask', 'Blue or green?'], { cwd: wt })).code, 0);
+  assert.deepEqual(await taskOf(fx, id).then((t) => [t.state, t.stage, t.next, t.text]), ['asking', 'waiting', 'lead', 'Blue or green?']);
+
+  const answered = await gw(fx, ['answer', id, 'Blue.']);
+  assert.equal(answered.code, 0, answered.stderr);
+  assert.match(answered.stderr, /pass it to the agent yourself/, 'no Herdr pane: the lead is told to deliver it');
+  assert.deepEqual(await taskOf(fx, id).then((t) => [t.state, t.text]), ['working', 'Blue.']);
+
+  assert.equal((await gw(fx, ['fail', id, 'the API is gone'])).code, 0);
+  assert.deepEqual(await taskOf(fx, id).then((t) => [t.state, t.next, t.text]), ['failed', 'lead', 'the API is gone']);
+
+  const early = await gw(fx, ['review', id, 'pass']);
+  assert.notEqual(early.code, 0);
+  assert.match(early.stderr, /only a submitted task is reviewed/);
+
+  await gw(fx, ['answer', id, 'Use the v2 API.']);
+  fs.writeFileSync(path.join(wt, 'done.txt'), 'x\n');
+  assert.equal((await gw(fx, ['submit'], { cwd: wt })).code, 0);
+  assert.match((await gw(fx, ['review', id, 'fail'])).stderr, /needs the findings/);
+  assert.equal((await gw(fx, ['review', id, 'fail', 'no test for it'])).code, 0);
+  assert.deepEqual(await taskOf(fx, id).then((t) => [t.state, t.text]), ['working', 'no test for it']);
+  assert.equal((await gw(fx, ['submit'], { cwd: wt })).code, 0);
+  assert.equal((await gw(fx, ['review', id, 'pass'])).code, 0);
+  assert.deepEqual(await taskOf(fx, id).then((t) => [t.state, t.stage, t.next]), ['ready', 'ready', 'lead']);
+
+  const log = await gw(fx, ['log', '--session', id]);
+  assert.match(log.stdout, /asked: Blue or green\?/);
+  assert.match(log.stdout, /gave up: the API is gone/);
+  assert.match(log.stdout, /review passed/);
+});
+
+test('wait returns when a watched task changes state, at the timeout otherwise, and never for an older event', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const id = await scripted(fx, 'waited');
+  await gw(fx, ['ask', id, 'an old question']);
+
+  const t0 = Date.now();
+  const quiet = await gw(fx, ['wait', '--timeout', '600ms', '--json'], { env: { GW_WAIT_POLL_MS: '50' } });
+  assert.equal(quiet.code, 0, quiet.stderr);
+  assert.deepEqual(JSON.parse(quiet.stdout).tasks, [], 'an ask from before the wait does not wake it');
+  assert.equal(JSON.parse(quiet.stdout).woke, 'timeout');
+  assert.ok(Date.now() - t0 < 10_000);
+
+  const waiting = gw(fx, ['wait', id, '--timeout', '30s', '--json'], { env: { GW_WAIT_POLL_MS: '50' } });
+  await new Promise((r) => setTimeout(r, 1500));
+  await gw(fx, ['answer', id, 'Do it this way.']);
+  const r = await waiting;
+  assert.equal(r.code, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.woke, 'event');
+  assert.deepEqual(out.tasks.map((t: any) => [t.id, t.state, t.reason, t.text]), [[id, 'working', 'answer', 'Do it this way.']]);
+
+  // --after: an event after that time, even one before the wait started, wakes it.
+  const since = await gw(fx, ['wait', id, '--after', new Date(t0).toISOString(), '--timeout', '5s', '--json'], { env: { GW_WAIT_POLL_MS: '50' } });
+  assert.equal(JSON.parse(since.stdout).woke, 'event');
+});
+
+test('wait sees an agent that stopped without an outcome, is blocked, or lost its pane; answer goes to the pane', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const calls = path.join(fx.root, 'herdr-calls.jsonl');
+  const bin = path.join(fx.root, 'fake-herdr');
+  fs.writeFileSync(bin, `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
+const pane = args[2];
+const status = { 'wT:p1': 'idle', 'wT:p2': 'blocked', 'wT:p3': 'working' }[pane];
+if (args[0] === 'agent' && args[1] === 'get') {
+  if (!status) { console.log('{"error":{"code":"agent_not_found"}}'); process.exit(1); }
+  console.log(JSON.stringify({ result: { agent: { agent_status: status } } }));
+} else if (args[0] === 'pane' && args[1] === 'get') { process.exit(pane === 'wT:p9' ? 1 : 0); }
+else console.log('{"result":{}}');
+`, { mode: 0o755 });
+  const env = { GW_HERDR_BIN: bin, GW_WAIT_POLL_MS: '20', GW_WAIT_PANE_MS: '50' };
+  const ids: string[] = [];
+  for (const [name, pane] of [['idle', 'wT:p1'], ['blocked', 'wT:p2'], ['busy', 'wT:p3'], ['gone', 'wT:p9']]) {
+    const id = await scripted(fx, name);
+    fs.writeFileSync(path.join(fx.sessionDir(id), '.gw-herdr.json'), JSON.stringify({ workspace: 'wT', tab: 'wT:t1', pane }));
+    ids.push(id);
+  }
+  const r = await gw(fx, ['wait', '--timeout', '20s', '--json'], { env });
+  assert.equal(r.code, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.woke, 'pane');
+  const got = Object.fromEntries(out.tasks.map((t: any) => [t.id, t.state]));
+  assert.equal(got[ids[1]], 'blocked');
+  assert.equal(got[ids[3]], 'stalled', 'a pane that is gone');
+  assert.ok(!(ids[2] in got), 'a working agent is left alone');
+  // The idle one needs two looks in a row; it may or may not have had them yet.
+  if (got[ids[0]]) assert.equal(got[ids[0]], 'stalled');
+
+  const a = await gw(fx, ['answer', ids[0], 'Carry on with the tests.'], { env });
+  assert.match(a.stderr, /answer sent to/);
+  const sent = fs.readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((c) => c[1] === 'prompt');
+  assert.deepEqual(sent, [['agent', 'prompt', 'wT:p1', 'Carry on with the tests.']]);
+});
+
+test('preflight is the deploy check (ready still works); land and done are one verb', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  for (const verb of ['preflight', 'ready']) {
+    const r = await gw(fx, [verb, '--json']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).ready, true);
+  }
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'x.txt'), 'x\n');
+  const r = await gw(fx, ['land', id, '-m', 'feat: x']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /merged \+ pushed: a/);
 });
