@@ -24,6 +24,14 @@ const TSX = path.join(HERE, '..', 'node_modules', '.bin', 'tsx');
 // Isolate from the developer's git config (gpg signing, hooks, odd defaults).
 const GIT_ENV = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
 
+// Isolate every gw this suite starts, however it starts it (gw() below, or a test that
+// sources gw.sh with its own env), from this machine's real hooks (the Control agent's),
+// its queue of turns and its list of workspaces. gw() still gives each fixture its own.
+const SUITE_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-suite-'));
+process.env.GW_HOOKS_DIR = path.join(SUITE_STATE, 'hooks');
+process.env.GW_TURNS_DIR = path.join(SUITE_STATE, 'turns');
+process.env.GW_WORKSPACES_FILE = path.join(SUITE_STATE, 'workspaces.json');
+
 export function sh(cmd: string, args: string[], cwd?: string): string {
   return execFileSync(cmd, args, { cwd, encoding: 'utf8', env: { ...process.env, ...GIT_ENV } }).trim();
 }
@@ -53,7 +61,7 @@ export interface Fixture {
 const roots: string[] = [];
 /** Remove every fixture created this run — call from a global after() hook. */
 export function cleanupFixtures(): void {
-  for (const r of roots.splice(0)) { try { fs.rmSync(r, { recursive: true, force: true }); } catch { /* busy/gone */ } }
+  for (const r of [...roots.splice(0), SUITE_STATE]) { try { fs.rmSync(r, { recursive: true, force: true }); } catch { /* busy/gone */ } }
 }
 
 export function makeFixture(opts: { repos?: Record<string, RepoOverrides> } = {}): Fixture {
