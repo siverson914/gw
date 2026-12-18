@@ -10,6 +10,7 @@
  *   gw setup    make gw work here, safe to re-run: check the tools, wire the shell rc,
  *               make the workspace if there is none (asks first), install the slash
  *               commands, skills, guidance block and write guard. --check only reports.
+ *               --all refreshes every workspace gw has used here (after moving gw).
  *   gw start    put EVERY repo on a fresh `gw/<name>` branch off origin/<base> under
  *               <root>/.worktrees/<id>/ and launch the agent there (or resume one).
  *               Agents/scripts: --prompt --name --json (no cd, no launch), or --herdr.
@@ -113,6 +114,34 @@ function bind(w: Workspace): void {
   WORKTREES_DIR = path.join(w.root, '.worktrees');
   ORANGE = hexAnsi(w.brandColor);
   setWorkspace(w);
+  rememberWorkspace(w.root);
+}
+
+// ── known workspaces ── every workspace gw has worked in on this machine, so
+// `gw setup --all` can refresh them all (the write guard and the guidance block carry
+// gw's install path, which goes stale when gw moves). Recorded on every bind, written
+// only when the root is new; a root whose gw.config.json is gone is dropped by --all.
+function workspacesFile(): string {
+  return process.env.GW_WORKSPACES_FILE || path.join(os.homedir(), '.local', 'share', 'gw', 'workspaces.json');
+}
+function knownWorkspaces(): string[] {
+  try {
+    const v = JSON.parse(fs.readFileSync(workspacesFile(), 'utf-8'));
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  } catch { return []; }
+}
+function saveWorkspaces(roots: string[]): void {
+  const file = workspacesFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify([...new Set(roots)].sort(), null, 2) + '\n');
+  fs.renameSync(tmp, file);
+}
+function rememberWorkspace(root: string): void {
+  const abs = path.resolve(root);
+  const known = knownWorkspaces();
+  if (known.includes(abs)) return;
+  try { saveWorkspaces([...known, abs]); } catch (e) { log(`!! could not record workspace ${abs} in ${workspacesFile()}: ${e instanceof Error ? e.message : String(e)}`); }
 }
 
 function log(s: string): void { process.stderr.write(`gw: ${s}\n`); }
@@ -1716,6 +1745,7 @@ async function cmdSetup(flags: Flags): Promise<void> {
   if (missing) die('setup: missing required tools above; install them and re-run.');
   wireShell(flags.rc);
   installCommands();
+  if (flags.all) { setupAll(); emit('NONE'); return; }
   if (!w || flags.force) {
     const at = w?.root ?? root;
     if (!(await scaffoldWorkspace(at, flags))) { emit('NONE'); return; }
@@ -1727,6 +1757,28 @@ async function cmdSetup(flags: Flags): Promise<void> {
   for (const k of REPO_KEYS) log(`${fs.existsSync(path.join(REPOS[k].dir, '.git')) ? 'ok' : '!!'}  ${k} repo at ${REPOS[k].dir}`);
   log(`ok workspace: ${REPO_ROOT}. Next: gw start`);
   emit('NONE');
+}
+
+// `gw setup --all`: refresh the per-workspace pieces (guidance block, write guard) in
+// every workspace gw knows on this machine. Run it after moving gw. A recorded root
+// with no gw.config.json any more is dropped from the list; one that fails to load is
+// reported and kept.
+function setupAll(): void {
+  const known = knownWorkspaces();
+  if (!known.length) { log(`no known workspaces yet (${workspacesFile()}); run gw setup in each workspace once`); return; }
+  const keep: string[] = [];
+  let failed = 0;
+  delete process.env.GW_ROOT; // each recorded root, not the workspace this shell is in
+  for (const root of known) {
+    if (!fs.existsSync(path.join(root, CONFIG_NAME))) { log(`dropped ${root}: no ${CONFIG_NAME} there any more`); continue; }
+    keep.push(root);
+    try { bind(loadWorkspace(root)); } catch (e) { failed++; log(`!! ${root}: ${e instanceof Error ? e.message : String(e)}`); continue; }
+    installAgentGuidance();
+    installClaudeGuard();
+  }
+  saveWorkspaces(keep);
+  if (failed) die(`setup --all: ${failed} workspace(s) failed to load (above)`);
+  log(`ok ${keep.length} workspace(s) refreshed`);
 }
 async function ghHandle(dir: string): Promise<string> {
   const email = await gitOut(dir, ['config', 'user.email']);
@@ -2121,7 +2173,7 @@ async function detectRepo(root: string, dir: string): Promise<RawConfig['repos']
 interface Flags {
   dryRun: boolean; noCheck: boolean; check: boolean; noSync: boolean; quick: boolean; full: boolean; pr: boolean; inClaude: boolean; yes: boolean;
   echoPrompt: boolean; simulatePushReject: boolean; force: boolean;
-  noContinue: boolean; new: boolean; show: boolean; help: boolean; noLaunch: boolean; json: boolean;
+  noContinue: boolean; new: boolean; show: boolean; help: boolean; noLaunch: boolean; json: boolean; all: boolean;
   herdr: boolean; noHerdr: boolean; noDeliver: boolean;
   accept: string[]; acceptCmds: string[]; positionals: string[]; timeout: string; after: string; note: string;
   prompt: string | null; name: string; since: string; sessionFilter: string; version: boolean;
@@ -2132,7 +2184,7 @@ function parseFlags(argv: string[]): Flags {
   const f: Flags = {
     dryRun: false, noCheck: false, check: false, noSync: false, quick: false, full: false, pr: false, inClaude: false, yes: false,
     echoPrompt: false, simulatePushReject: false, force: false,
-    noContinue: false, new: false, show: false, help: false, noLaunch: false, json: false,
+    noContinue: false, new: false, show: false, help: false, noLaunch: false, json: false, all: false,
     herdr: false, noHerdr: false, noDeliver: false,
     accept: [], acceptCmds: [], positionals: [], timeout: '', after: '', note: '',
     prompt: null, name: '', since: '', sessionFilter: '', version: false,
@@ -2155,6 +2207,7 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--show') f.show = true;
     else if (a === '--no-launch') f.noLaunch = true;
     else if (a === '--json') f.json = true;
+    else if (a === '--all') f.all = true;
     else if (a === '--herdr') f.herdr = true;
     else if (a === '--no-herdr') f.noHerdr = true;
     else if (a === '--no-deliver') f.noDeliver = true;
@@ -2192,6 +2245,9 @@ const HELP = `gw — Grove Workspace
                                               install the slash commands, skills, guidance
                                               block and write guard. Safe to re-run.
                                               --check only reports and changes nothing.
+  gw setup --all                              refresh the guidance block and write guard in
+                                              every workspace gw has used on this machine
+                                              (run it after moving gw).
   gw start [WT-id] [--no-continue] [--new]    branch every repo, choose + launch an agent
            [--agent claude|codex|grok]
            [--model id] [--effort level]

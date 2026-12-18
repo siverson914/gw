@@ -126,7 +126,7 @@ async function main() {
   const summary = headline.length ? headline.join('\n') : 'Models were retired upstream';
   await run('notify-send', [
     '-u', 'critical', '-a', 'gw', 'gw: model lineup changed',
-    `${summary}\n\nLog: ${logFile.replace(homedir(), '~')}\nUpdate DEFAULT_AGENTS in ~/Github/gw/src/config.ts`,
+    `${summary}\n\nLog: ${logFile.replace(homedir(), '~')}\nUpdate DEFAULT_AGENTS in gw's src/config.ts`,
   ]);
 }
 

@@ -145,9 +145,9 @@ export function gw(fx: Fixture, args: string[], opts: { cwd?: string; env?: Reco
     const { GW_BASE: _leakedBase, GW_CHANGED_FILES: _leakedChanged, GW_TURN: _leakedTurn, ...inheritedEnv } = process.env;
     const child = spawn(TSX, [GW_TS, ...args], {
       cwd: opts.cwd ?? fx.root,
-      // GW_HOOKS_DIR / GW_TURNS_DIR: never this machine's real hooks (the Control agent's)
-      // or its real queue of turns from a test.
-      env: { ...inheritedEnv, ...GIT_ENV, GW_ROOT: fx.root, GW_OUT: out, GW_HOOKS_DIR: path.join(fx.root, '.no-hooks'), GW_TURNS_DIR: path.join(fx.root, '.turns'), ...opts.env },
+      // GW_HOOKS_DIR / GW_TURNS_DIR / GW_WORKSPACES_FILE: never this machine's real hooks
+      // (the Control agent's), its real queue of turns or its list of workspaces from a test.
+      env: { ...inheritedEnv, ...GIT_ENV, GW_ROOT: fx.root, GW_OUT: out, GW_HOOKS_DIR: path.join(fx.root, '.no-hooks'), GW_TURNS_DIR: path.join(fx.root, '.turns'), GW_WORKSPACES_FILE: path.join(fx.root, '.workspaces.json'), ...opts.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '', stderr = '';

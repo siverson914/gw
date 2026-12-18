@@ -1584,3 +1584,34 @@ test('preflight is the deploy check (ready still works); land and done are one v
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stderr, /merged \+ pushed: a/);
 });
+
+test('setup --all refreshes the write guard in every workspace gw has used, and drops one that is gone', async () => {
+  const fx = makeFixture();
+  const other = makeFixture();
+  const gone = makeFixture();
+  const home = fs.mkdtempSync(path.join(fx.root, 'home-'));
+  const list = path.join(fx.root, 'workspaces.json');
+  const env = { HOME: home, CODEX_HOME: path.join(home, '.codex'), GW_WORKSPACES_FILE: list };
+  // Working in a workspace records it.
+  for (const f of [fx, other, gone]) assert.equal((await gw(f, ['status', '--json'], { env })).code, 0);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(list, 'utf8')), [fx.root, other.root, gone.root].sort());
+
+  // A stale guard path (gw moved) in two workspaces; the third loses its config.
+  const stale = { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node "/old/gw/hooks/guard.mjs"' }] }] } };
+  for (const f of [fx, other]) {
+    fs.mkdirSync(path.join(f.root, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(f.root, '.claude', 'settings.json'), JSON.stringify(stale));
+  }
+  fs.rmSync(path.join(gone.root, 'gw.config.json'));
+
+  const r = await gw(fx, ['setup', '--all'], { cwd: home, env });
+  assert.equal(r.code, 0, r.stderr);
+  for (const f of [fx, other]) {
+    const s = JSON.parse(fs.readFileSync(path.join(f.root, '.claude', 'settings.json'), 'utf8'));
+    const cmds = s.hooks.PreToolUse.flatMap((e: { hooks: Array<{ command: string }> }) => e.hooks.map((h) => h.command));
+    assert.deepStrictEqual(cmds, [`node "${GUARD}"`], `${f.root}: one guard, at gw's real path`);
+    assert.match(fs.readFileSync(path.join(f.root, 'CLAUDE.md'), 'utf8'), /<!-- gw:begin /);
+  }
+  assert.match(r.stderr, /dropped .*: no gw\.config\.json/);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(list, 'utf8')), [fx.root, other.root].sort());
+});
