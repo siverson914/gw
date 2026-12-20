@@ -450,6 +450,17 @@ function withFlag(argv: string[], flag: string, value: string | null): string[] 
 function launchArgv(agent: AgentCfg, base: string[], selected: { model: string | null; effort: string | null }): string[] {
   return withFlag(withFlag(base, agent.modelFlag, selected.model), agent.effortFlag, selected.effort);
 }
+// --permission-mode <mode>: replaces the mode the launcher sets (claude's and grok's
+// launchers carry --permission-mode), or adds it for claude. Another agent has no such
+// flag: refused, never passed through. For this launch only; a resume uses the config's.
+function withPermissionMode(argv: string[], agentKey: string, mode: string): string[] {
+  if (!mode) return argv;
+  if (!/^[A-Za-z]{1,32}$/.test(mode)) die(`--permission-mode takes a mode name (auto, acceptEdits, plan, default...), got "${mode}".`);
+  const i = argv.indexOf('--permission-mode');
+  if (i >= 0 && i + 1 < argv.length) return [...argv.slice(0, i + 1), mode, ...argv.slice(i + 2)];
+  if (agentKey !== 'claude') die(`--permission-mode is for claude; agent "${agentKey}" has no permission mode flag.`);
+  return [argv[0], '--permission-mode', mode, ...argv.slice(1)];
+}
 /** "sonnet, high effort" / "high effort" / "sonnet" / "" — for start/resume logs. */
 function describeSelection(s: { model: string | null; effort: string | null }): string {
   return [s.model, s.effort && `${s.effort} effort`].filter(Boolean).join(', ');
@@ -645,6 +656,7 @@ async function cmdStart(flags: Flags): Promise<void> {
   const agentKey = flags.agent || picked?.agent || WS.defaultAgent;
   const agent = WS.agents[agentKey];
   if (!agent) die(`unknown agent "${agentKey}" (configured: ${Object.keys(WS.agents).join(', ')})`);
+  withPermissionMode(agent.launcher, agentKey, flags.permissionMode); // refuse a bad mode before any worktree exists
   // A TTY choice carries its model + effort explicitly. Piped/scripted starts preserve
   // the provider defaults unless --model/--effort were passed (matching pre-picker behavior).
   const model = flags.model || picked?.model || (agentKey === 'claude' ? inferred : undefined) || null;
@@ -660,7 +672,7 @@ async function cmdStart(flags: Flags): Promise<void> {
   const desc = describeSelection(selected);
   log(`started ${id} (gw/${id}) across ${REPO_KEYS.join(', ')} with ${agentKey}${desc ? ` on ${desc}` : ''}`);
   if (agentKey === 'claude') seedMcpApproval(sessionDir(WORKTREES_DIR, id));
-  const launcher = launchArgv(agent, agent.launcher, selected);
+  const launcher = withPermissionMode(launchArgv(agent, agent.launcher, selected), agentKey, flags.permissionMode);
   record('start', id, { ...(flags.accept.length || flags.acceptCmds.length ? { accept: flags.accept, checks: flags.acceptCmds } : {}), title: slug, number: claim.n, claimed: claim.via, ...(claim.reason ? { claim_note: claim.reason } : {}), dir: sessionDir(WORKTREES_DIR, id), repos: REPO_KEYS, agent: agentKey, model: model ?? null, launch: herdr ? 'herdr' : noLaunch(flags) ? 'scripted' : 'terminal' });
   if (noLaunch(flags)) { reportSession(flags, id, selected, launcher, false); return; }
   const seed = prompt ? wrapPrompt(id, prompt, flags.accept, flags.acceptCmds) : '';
@@ -2238,7 +2250,7 @@ interface Flags {
   accept: string[]; acceptCmds: string[]; positionals: string[]; timeout: string; after: string; note: string;
   prompt: string | null; name: string; since: string; sessionFilter: string; version: boolean;
   message: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
-  unknown: string[];
+  permissionMode: string; unknown: string[];
 }
 function parseFlags(argv: string[]): Flags {
   const f: Flags = {
@@ -2248,7 +2260,7 @@ function parseFlags(argv: string[]): Flags {
     herdr: false, noHerdr: false, noDeliver: false,
     accept: [], acceptCmds: [], positionals: [], timeout: '', after: '', note: '',
     prompt: null, name: '', since: '', sessionFilter: '', version: false,
-    message: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', unknown: [],
+    message: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', unknown: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -2288,6 +2300,7 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--agent') f.agent = argv[++i] ?? '';
     else if (a === '--model') f.model = argv[++i] ?? '';
     else if (a === '--effort') f.effort = argv[++i] ?? '';
+    else if (a === '--permission-mode') f.permissionMode = argv[++i] ?? '';
     else if (a === '-m' || a === '--message') f.message = argv[++i] ?? '';
     else if (a === '-h' || a === '--help') f.help = true;
     else if (!a.startsWith('-')) { f.positionals.push(a); if (!f.session) f.session = a; } // positional: session-id for start(resume)/done/abort, ids and text for the task verbs
@@ -2311,6 +2324,7 @@ const HELP = `gw — Grove Workspace
   gw start [WT-id] [--no-continue] [--new]    branch every repo, choose + launch an agent
            [--agent claude|codex|grok]
            [--model id] [--effort level]
+           [--permission-mode mode]
            [--prompt text] [--name slug]
            [--no-launch] [--json]
            [--herdr|--no-herdr]

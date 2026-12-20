@@ -1657,3 +1657,21 @@ test('setup --all refreshes the write guard in every workspace gw has used, and 
   assert.match(r.stderr, /dropped .*: no gw\.config\.json/);
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(list, 'utf8')), [fx.root, other.root].sort());
 });
+
+test('start --permission-mode replaces the launcher\'s mode (claude), and is refused before any worktree for an agent without one', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const herdr = fakeHerdr(fx.root);
+  const r = await gw(fx, ['start', '--herdr', '--model', 'claude-opus-5-5', '--permission-mode', 'acceptEdits', '--prompt', 'x', '--name', 'pm', '--json'], { env: HERDR_ENV(herdr.bin) });
+  assert.equal(r.code, 0, r.stderr);
+  const info = JSON.parse(r.stdout);
+  const i = info.launcher.indexOf('--permission-mode');
+  assert.ok(i > 0, JSON.stringify(info.launcher));
+  assert.equal(info.launcher[i + 1], 'acceptEdits');
+  assert.equal(info.launcher.filter((w: string) => w === '--permission-mode').length, 1, 'replaced, not added twice');
+  assert.ok(info.launcher.includes('claude-opus-5-5'));
+
+  const bad = await gw(fx, ['start', '--no-launch', '--agent', 'codex', '--permission-mode', 'auto', '--prompt', 'x', '--name', 'pmc'], {});
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /--permission-mode is for claude/);
+  assert.ok(!fs.existsSync(path.join(fx.root, '.worktrees', 'WT-002-pmc')), 'no session on a refused mode');
+});
