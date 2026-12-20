@@ -17,7 +17,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { makeFixture, cloneWorkspace, gw, git, sh, startSession, cleanupFixtures, writeConfig, GW_TS } from './fixture.js';
-import { parseId, slugify, machineTag, toolchainArgv, findOnPath, globToRegExp, matchingFiles } from '../src/lib/worktrees.js';
+import { parseId, slugify, machineTag, toolchainArgv, findOnPath } from '../src/lib/worktrees.js';
 import { conflicts, covers } from '../src/lib/turns.js';
 
 after(cleanupFixtures);
@@ -370,57 +370,99 @@ test('gates are told the changed files with both paths of a moved file, and whet
   assert.equal(fs.readFileSync(path.join(fx.root, 'quick'), 'utf8'), '1');
 });
 
-test('globToRegExp: * stays in one segment, ** spans any depth (including none)', () => {
-  assert.ok(globToRegExp('**/package.json').test('package.json'));
-  assert.ok(globToRegExp('**/package.json').test('server/package.json'));
-  assert.ok(!globToRegExp('**/package.json').test('server/package.json.bak'));
-  assert.ok(globToRegExp('server/src/middleware/**').test('server/src/middleware/auth.ts'));
-  assert.ok(globToRegExp('server/src/middleware/**').test('server/src/middleware/a/b.ts'));
-  assert.ok(!globToRegExp('server/*.ts').test('server/src/x.ts'));
-  assert.ok(globToRegExp('a.b?').test('a.bc') && !globToRegExp('a.b?').test('axbc'), '. is literal, ? is one char');
-  assert.deepStrictEqual(matchingFiles(['README.md', 'db/1.sql', 'x/package.json'], ['db/**', '**/package.json']), ['db/1.sql', 'x/package.json']);
-});
+// ── stamps ───────────────────────────────────────────────────────────────────
 
-test('wide tier: a changed file matching gateWideWhen runs gateWide instead of the quick gate, even with --quick', async () => {
-  const mk = (name: string) => ['bash', '-c', `touch "$GW_MARK_DIR/${name}"`];
-  const fx = makeFixture({
-    repos: { a: { gate: mk('full'), gateQuick: mk('quick'), gateQuickDefault: true, gateWide: mk('wide'), gateWideWhen: ['db/**', '**/package.json'] } },
-  });
+/** A repo `a` whose gate and stampRecheck leave a mark in fx.root, accepting stamps of `true`. */
+function stampFixture() {
+  const mark = (name: string) => ['bash', '-c', `touch "$GW_MARK_DIR/${name}"`];
+  const fx = makeFixture({ repos: { a: { gate: mark('gate'), stamps: ['true'], stampRecheck: mark('recheck') } } });
   const env = { GW_MARK_DIR: fx.root };
-  const marks = () => ['full', 'quick', 'wide'].filter((m) => fs.existsSync(path.join(fx.root, m)));
-  const clear = () => { for (const m of ['full', 'quick', 'wide']) fs.rmSync(path.join(fx.root, m), { force: true }); };
+  const marks = () => ['gate', 'recheck'].filter((m) => fs.existsSync(path.join(fx.root, m)));
+  const events = () => fs.readFileSync(path.join(fx.root, '.gw', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  return { fx, env, marks, events };
+}
+const dropLocalStamps = (dir: string) => {
+  for (const ref of git(dir, ['for-each-ref', '--format=%(refname)', 'refs/gw/stamps/']).split('\n').filter(Boolean)) git(dir, ['update-ref', '-d', ref]);
+};
 
-  const id1 = await startSession(fx);
-  fs.writeFileSync(path.join(fx.wt(id1, 'a'), 'notes.txt'), 'x\n');
-  const r1 = await gw(fx, ['done', id1, '-m', 'feat: notes'], { env });
-  assert.equal(r1.code, 0, r1.stderr);
-  assert.deepStrictEqual(marks(), ['quick']);
-
-  clear();
-  const id2 = await startSession(fx);
-  fs.mkdirSync(path.join(fx.wt(id2, 'a'), 'db'));
-  fs.writeFileSync(path.join(fx.wt(id2, 'a'), 'db', '1.sql'), 'select 1;\n');
-  const r2 = await gw(fx, ['done', id2, '--quick', '-m', 'feat: migration'], { env });
-  assert.equal(r2.code, 0, r2.stderr);
-  assert.deepStrictEqual(marks(), ['wide']);
-  assert.match(r2.stderr, /wide gate: .*db\/1\.sql|need the wide gate.*db\/1\.sql/);
-
-  clear();
-  const id3 = await startSession(fx);
-  fs.mkdirSync(path.join(fx.wt(id3, 'a'), 'pkg'));
-  fs.writeFileSync(path.join(fx.wt(id3, 'a'), 'pkg', 'package.json'), '{}\n');
-  assert.equal((await gw(fx, ['done', id3, '-m', 'chore: pkg'], { env })).code, 0);
-  assert.deepStrictEqual(marks(), ['wide'], 'a nested package.json matches **/package.json');
+test('stamp gate: a passing stamp on the exact tree, read back from origin, lands without re-running the gate', async () => {
+  const { fx, env, marks, events } = stampFixture();
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n'); // uncommitted: the stamp is of the files on disk
+  const s = await gw(fx, ['run', '--stamp', '--', 'true'], { cwd: fx.wt(id, 'a') });
+  assert.equal(s.code, 0, s.stderr);
+  assert.match(s.stderr, /stamped pass on tree [0-9a-f]{12} \(pushed to origin\)/);
+  // Another machine made it: only origin has it.
+  const tree = git(fx.origin('a'), ['for-each-ref', '--format=%(refname:lstrip=3)', 'refs/gw/stamps/']);
+  assert.match(tree, /^[0-9a-f]{40}$/);
+  dropLocalStamps(fx.co('a'));
+  const d = await gw(fx, ['done', id, '-m', 'feat: x'], { env });
+  assert.equal(d.code, 0, d.stderr);
+  assert.deepStrictEqual(marks(), [], 'the gate must not run');
+  assert.match(d.stderr, /\[a\] stamped: true passed on .* on this exact tree/);
+  assert.match(d.stderr, /merged \+ pushed: a/);
+  const land = events().find((e) => e.event === 'land');
+  assert.strictEqual(land.details.gate, 'stamped');
+  assert.deepStrictEqual(land.details.stamps.map((x: { repo: string; tree: string; machine: string; cmd: string }) => [x.repo, x.tree, x.machine, x.cmd]), [['a', tree, os.hostname(), 'true']]);
+  assert.ok(!events().some((e) => e.event === 'turn' && String(e.details.cmd).startsWith('gate')), 'a fully stamped land takes no turn');
+  assert.strictEqual(git(fx.origin('a'), ['rev-parse', 'main^{tree}']), tree, 'what landed is exactly the stamped tree');
 });
 
-test('wide tier uses its own gateWideTimeoutMs, not the default gate timeout', async () => {
-  const fx = makeFixture({ repos: { a: { gate: ['true'], gateWide: ['sleep', '5'], gateWideWhen: ['db/**'], gateWideTimeoutMs: 1000 } } });
+test('stamp gate: a stamp written with plain git (the README recipe, no gw) counts the same', async () => {
+  const { fx, env, marks, events } = stampFixture();
   const id = await startSession(fx);
-  fs.mkdirSync(path.join(fx.wt(id, 'a'), 'db'));
-  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'db', '1.sql'), 'select 1;\n');
-  const r = await gw(fx, ['done', id, '-m', 'feat: migration']);
-  assert.notEqual(r.code, 0);
-  assert.match(r.stderr, /wide gate TIMED OUT after 1s/);
+  const wt = fx.wt(id, 'a');
+  fs.writeFileSync(path.join(wt, 'feature.txt'), 'x\n');
+  const readme = fs.readFileSync(path.join(path.dirname(GW_TS), '..', 'README.md'), 'utf8');
+  const recipe = readme.match(/Any tool can write one with git alone[^`]*```sh\n([\s\S]*?)```/)![1].replace('./frag check fast', 'true');
+  sh('bash', ['-c', recipe], wt);
+  dropLocalStamps(fx.co('a'));
+  const d = await gw(fx, ['done', id, '-m', 'feat: x'], { env });
+  assert.equal(d.code, 0, d.stderr);
+  assert.deepStrictEqual(marks(), []);
+  assert.strictEqual(events().find((e) => e.event === 'land').details.gate, 'stamped');
+});
+
+test('stamp gate: when merging main changes a stamped tree, stampRecheck runs instead of the gate', async () => {
+  const { fx, env, marks, events } = stampFixture();
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n');
+  assert.equal((await gw(fx, ['run', '--stamp', '--', 'true'], { cwd: fx.wt(id, 'a') })).code, 0);
+  fs.writeFileSync(path.join(fx.co('a'), 'other.txt'), 'main moved\n');
+  git(fx.co('a'), ['add', '-A']); git(fx.co('a'), ['commit', '-q', '-m', 'other']); git(fx.co('a'), ['push', '-q', 'origin', 'main']);
+  const d = await gw(fx, ['done', id, '-m', 'feat: x'], { env });
+  assert.equal(d.code, 0, d.stderr);
+  assert.deepStrictEqual(marks(), ['recheck']);
+  assert.match(d.stderr, /merging origin\/main changed the tree: running stampRecheck/);
+  assert.strictEqual(events().find((e) => e.event === 'land').details.gate, 'passed');
+});
+
+test('stamp gate: a failing stamp, a stamp of another command, or files changed during the run never skip the gate', async () => {
+  const { fx, env, marks } = stampFixture();
+  const id = await startSession(fx);
+  const wt = fx.wt(id, 'a');
+  fs.writeFileSync(path.join(wt, 'feature.txt'), 'x\n');
+  // Files changed while it ran: no stamp at all.
+  const c = await gw(fx, ['run', '--stamp', '--', 'bash', '-c', 'echo more >> feature.txt'], { cwd: wt });
+  assert.equal(c.code, 0, c.stderr);
+  assert.match(c.stderr, /no stamp: files changed while the command ran/);
+  assert.strictEqual(git(fx.origin('a'), ['for-each-ref', 'refs/gw/stamps/']), '');
+  // Another command passed on this tree: not one the config accepts.
+  assert.equal((await gw(fx, ['run', '--stamp', '--', 'bash', '-c', 'exit 0'], { cwd: wt })).code, 0);
+  let d = await gw(fx, ['done', id, '--dry-run', '-m', 'feat: x'], { env });
+  assert.equal(d.code, 0, d.stderr);
+  assert.match(d.stderr, /a stamp for this tree exists but doesn't count \(pass, bash -c exit 0\)/);
+  assert.deepStrictEqual(marks(), ['gate']);
+  fs.rmSync(path.join(fx.root, 'gate'));
+  // The accepted command failed on this tree (the newer stamp replaces the pass).
+  writeConfig(fx.root, { a: { gate: ['bash', '-c', 'touch "$GW_MARK_DIR/gate"'], stamps: ['false'] } });
+  const f = await gw(fx, ['run', '--stamp', '--', 'false'], { cwd: wt });
+  assert.equal(f.code, 1);
+  assert.match(f.stderr, /stamped fail/);
+  d = await gw(fx, ['done', id, '-m', 'feat: x'], { env });
+  assert.equal(d.code, 0, d.stderr);
+  assert.match(d.stderr, /doesn't count \(fail, false\)/);
+  assert.deepStrictEqual(marks(), ['gate']);
 });
 
 /** Canonical `a` with a gitignored node_modules: two third-party packages and a

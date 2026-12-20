@@ -569,27 +569,6 @@ export function relinkSession(worktreesRoot: string, sessionId: string, repos: R
   return out;
 }
 
-/** Glob (`*` = one path segment's chars, `**` = any depth) to an anchored RegExp. */
-export function globToRegExp(glob: string): RegExp {
-  let re = '';
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    if (c === '*' && glob[i + 1] === '*') {
-      i++;
-      if (glob[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*';
-    } else if (c === '*') re += '[^/]*';
-    else if (c === '?') re += '[^/]';
-    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp(`^${re}$`);
-}
-
-/** The changed files that match any of the globs. */
-export function matchingFiles(files: string[], globs: string[]): string[] {
-  const res = globs.map(globToRegExp);
-  return files.filter((f) => res.some((r) => r.test(f)));
-}
-
 /** Create (or re-enter) a session's worktree set: for each repo, a worktree at
  *  `<worktreesRoot>/<sessionId>/<repo>` on `branch`, with gitignored deps/env
  *  symlinked in so gates can run. Idempotent: an existing isolated worktree is left

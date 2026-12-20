@@ -1,6 +1,6 @@
 {
   "name": "@siverson914/gw",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Grove Workspace — parallel, isolated agent work-sessions across many git repos, with a safe one-shot land and a deploy-readiness check.",
   "type": "module",
   "bin": {

@@ -123,7 +123,7 @@ so `git log --format='%(trailers:key=Gw-Session,valueonly)'` leads from any comm
 | `gw wait [WT-id…] [--timeout 30m] [--after time] [--json]` | Block until a watched task (default: every open session) changes state, or its agent stops without an outcome, is blocked, or loses its pane; or the timeout (at most 4h). |
 | `gw land [WT-id] …` | The same as `gw done`, under the name the lead uses. It reuses the gate of a submit that is still current (same heads, nothing uncommitted, `origin/<base>` unmoved). |
 | `gw preflight [--json]` (or `gw ready`) | Safe to deploy? No session holds unlanded work, every checkout sits exactly on `origin/<base>` (fast-forwarded where it can be). Exit 0 = a deploy ships exactly what landed. It also removes sessions with nothing to land that have been idle 2 days (not one whose Herdr tab is open, nor the one it runs in), listed as `removed`. |
-| `gw run [--alone\|--shared] [--use name]… [--why text] -- <cmd>` | Wait for a turn on this machine, run the command, give the turn up when it ends, crash included. See [Machine turns](#machine-turns-gw-run). |
+| `gw run [--alone\|--shared] [--use name]… [--why text] [--stamp] -- <cmd>` | Wait for a turn on this machine, run the command, give the turn up when it ends, crash included. See [Machine turns](#machine-turns-gw-run). `--stamp` records the result on the repo's tree, see [Stamps](#stamps-a-check-that-already-passed). |
 | `gw log [--since 24h\|7d\|date] [--session WT-id] [--json]` | The workspace's history, newest last, from its [event log](#the-event-log-gw-log): sessions started, gates passed and failed (with how long they took), turns waited for and held, lands (repos, commits, the pushed sha), failed `done`s and aborts, each with its time and machine. `--session` takes the id or its short form (`WT-071`); `--json` prints the events as logged. |
 | `gw --version` | gw's version (also in `gw status --json` as `gw.version`), so a tool that drives gw can tell when a machine's gw is too old. |
 | `gw abort [WT-id] [--yes]` | Discard a session's branch work in every repo. Base branches are never touched. Agent wrappers use `--in-agent`, which refuses to discard unlanded work unless `--yes` is passed, so an agent can never silently destroy real work. |
@@ -232,6 +232,39 @@ gw run --use card -- tools/screenshot.sh                                    # sh
 - **Seeing it.** `gw status` lists running and waiting turns (who, what, why, for how long, waiting for which); `--json` gives them as `turns`. The queue lives in `~/.local/share/gw/turns/` (or `$GW_TURNS_DIR`): one JSON file per turn, plain to read for any tool (the Gipity Control agent shows it per machine). It works with no server and no network.
 - **Limits.** Only work that goes through the queue is coordinated: a build started outside it can still spoil a measurement. An `--alone` turn waits for running shared turns to finish; it never stops them.
 
+## Stamps: a check that already passed
+
+A builder usually runs the project's check before it says it is finished. Without a record of that, `gw done` runs the same check again (minutes, and flaky on a loaded machine), or the land skips it with `--no-check` and leaves no record at all. A **stamp** is that record, kept in git, so the gate can trust it instead of re-running.
+
+**What a stamp is.** A commit object whose tree is the exact tree that was checked, no parent, and a one-line JSON message, at the ref `refs/gw/stamps/<tree>`:
+
+```json
+{"v":1,"tree":"<tree sha>","result":"pass","machine":"gb10","at":"2026-12-20T21:40:00.000Z","cmd":"./frag check fast","duration_ms":412000}
+```
+
+It is pushed to origin, so a stamp made on one machine counts when the land runs on another, with nothing but git. Plain `git fetch` never pulls these refs; gw fetches only the one it needs. The newest stamp for a tree replaces the older one.
+
+**Making one.** `gw run --stamp -- <check>` in the repo: it takes the tree of the files as they are on disk (committed or not, untracked files included, the repo's `linkPaths` left out), runs the check, and stamps `pass` (exit 0) or `fail`. If the files changed while the check ran, it writes no stamp. Any tool can write one with git alone, e.g. at the end of a check script:
+
+```sh
+idx=$(mktemp); cp "$(git rev-parse --git-path index)" "$idx"
+tree=$(GIT_INDEX_FILE=$idx git add -A && GIT_INDEX_FILE=$idx git write-tree); rm -f "$idx"
+msg=$(printf '{"v":1,"tree":"%s","result":"%s","machine":"%s","at":"%s","cmd":"%s"}' \
+  "$tree" pass "$(hostname -s)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "./frag check fast")
+c=$(GIT_AUTHOR_NAME=gw GIT_AUTHOR_EMAIL=gw@localhost GIT_COMMITTER_NAME=gw GIT_COMMITTER_EMAIL=gw@localhost \
+  git commit-tree "$tree" -m "$msg")
+git update-ref "refs/gw/stamps/$tree" "$c" && git push -q origin "+refs/gw/stamps/$tree"
+```
+
+Take the tree **before** the check runs, and write the stamp only if the tree is the same afterwards.
+
+**How the gate uses it.** A repo opts in with `"stamps"`: the commands whose stamp counts (compared with spaces collapsed). For each changed repo, `gw done` (and `gw submit`) commits, merges `origin/<base>` in, then:
+1. A passing stamp of an accepted command on the exact tree being landed: the gate is not run. The land's event says `"gate": "stamped"` with the stamp's machine and time, and `gw log` and Control show it.
+2. Else, if the branch's own tree (before the merge) has such a stamp but the merge changed the tree: it runs `stampRecheck` if the repo has one, else the gate.
+3. Else: the gate, as always.
+
+A failing stamp, one of another command, or one whose ref, commit tree and JSON tree don't all agree never counts. A branch name never enters into it. A land whose every repo is stamped, with no session gate or task check to run, takes no turn on the machine, so it doesn't wait behind an `--alone` job.
+
 ## The event log: `gw log`
 
 gw keeps the workspace's history in `<root>/.gw/events.jsonl`: one JSON line per event, appended and never rewritten. Past 4 MB it moves to `events.1.jsonl` (one old file is kept), so it stays small. The root is not a git repo, so the log is never committed.
@@ -243,9 +276,9 @@ gw keeps the workspace's history in `<root>/.gw/events.jsonl`: one JSON line per
 | Event | When | `details` |
 |---|---|---|
 | `start` | a new session was created, before its agent launches | `title`, `dir`, `repos`, `agent`, `model`, `launch` |
-| `gate` | one gate of `gw done` ran (also the session gate) | `repo`, `gate` (gate, quick gate, wide gate, session gate), `cmd`, `ok`, `exit`, `timed_out`, `duration_ms` |
+| `gate` | one gate of `gw done` ran (also the session gate) | `repo`, `gate` (gate, quick gate, stamp recheck, session gate, check, or stamp: a stamp stood in, with `tree`, `machine`, `stamped_at`), `cmd`, `ok`, `exit`, `timed_out`, `duration_ms` |
 | `turn` | a turn on this machine (`gw run` in the workspace, or a gate) | `action`: `waited` (the first time it has to wait, with `behind`), `held` (with `turn`, `waited_ms`), `released` (with `held_ms`, and `exit` for `gw run`); plus `mode`, `uses`, `cmd`, `why` |
-| `land` | `gw done` landed every changed repo and removed the session | `repos` (names), `landed`: per repo `sha`, `commits`, `files`, `added`, `deleted`; `pr`, `gate` (passed or skipped), `duration_ms` |
+| `land` | `gw done` landed every changed repo and removed the session | `repos` (names), `landed`: per repo `sha`, `commits`, `files`, `added`, `deleted`; `pr`, `gate` (passed, stamped or skipped), `stamps` (per stamped repo: `repo`, `tree`, `machine`, `at`, `cmd`), `duration_ms` |
 | `fail` | `gw done` stopped: a gate failed, a repo didn't land, ... | `error` |
 | `abort` | `gw abort` discarded the session | `unlanded` |
 
@@ -301,9 +334,8 @@ It keeps one worktree set per session under `<root>/.worktrees/<WT-id>/<repo>` �
       "gate": ["npm", "run", "test:fast"],         // fast pre-merge check; null = none
       "gateQuick": ["npm", "run", "test:changed"], // optional lighter gate for `gw done --quick`; null = fall back to gate
       "gateQuickDefault": true,                    // run gateQuick by default (no --quick); --full forces the full gate
-      "gateWide": ["npm", "run", "test:all"],      // optional broader gate for risky changes (see gateWideWhen)
-      "gateWideWhen": ["db/migrations/**", "packages/shared/**"], // changed-file globs that select gateWide
-      "gateWideTimeoutMs": 5400000,                // timeout for gateWide (default: the 25 min gate timeout)
+      "stamps": ["npm run test:fast"],             // commands whose passing stamp on the landed tree replaces the gate
+      "stampRecheck": ["npm", "run", "test:smoke"],// run instead of the gate when main's merge changed a stamped tree
       "nmScope": "@myproject"                      // npm workspace scope needing a per-worktree node_modules farm
     }
   ]
@@ -320,7 +352,7 @@ automatically. Each session saves its selection in
 - **`gateLock`**: every gate takes a shared turn on the machine (see [Machine turns](#machine-turns-gw-run)). By default it also holds the workspace's gate, so only one gate runs at a time in the whole workspace and concurrent suites can't starve a shared test DB. Set `"repo"` when the repos' gates don't share such a resource: a gate then waits only for another gate of the *same* repo. `"none"` holds no gate resource at all.
 - **`gateQuick`**: an optional lighter, diff-scoped gate used under `gw done --quick`; without it, `--quick` runs the full `gate` (never *less* safe). Every gate — full or quick — is handed `GW_BASE` (the base ref) and `GW_CHANGED_FILES` (newline-separated paths changed on the branch), so a quick gate can run just the affected tests (e.g. `jest --changedSince=$GW_BASE`). A moved file is listed under both its old and its new path. `GW_GATE_QUICK` is `1` when `--quick` was asked for, so a repo with no `gateQuick` of its own can tell that another repo's gate in the same `done` is the light one.
 - **`gateQuickDefault`**: set `true` to run `gateQuick` on *every* land without `--quick` (pass `--full` to force the complete gate anyway). Only safe where something downstream re-runs the full suite — e.g. a deploy that gates on tests. A repo that ships straight from a land with no later full run should leave this off so its full `gate` stays the pre-ship line.
-- **`gateWide`** / **`gateWideWhen`**: when any changed file matches a `gateWideWhen` glob (`*` within a path segment, `**` any depth), gw runs `gateWide` instead of `gate`/`gateQuick`, even under `--quick` or `gateQuickDefault`. Use it for changes a diff-scoped run can't localize: migrations, a shared package, middleware. Keep the list to the truly risky paths: the wide gate holds the workspace's gate for its whole run. `gateWideTimeoutMs` gives it a realistic timeout (a whole suite outlasts the 25 min default); `GW_GATE_TIMEOUT_MS` still overrides every gate.
+- **`stamps`** / **`stampRecheck`**: see [Stamps](#stamps-a-check-that-already-passed). Without `stamps`, a repo always runs its gate.
 - **`nmScope`**: set only for npm/yarn **workspace** monorepos where `node_modules/<scope>/*` symlinks back into the repo; gw rebuilds those links per-worktree so a worktree's edits to a local package are seen by its own tests. That farm is a snapshot, so gw re-syncs it with the canonical install (`gw relink`) on `gw done` before the gate, on re-entering a session, and from `gw status` whenever the canonical `node_modules/.package-lock.json` changed. Never run `npm install` inside a worktree (the write guard blocks it for Claude): install in the canonical checkout, then `gw relink --all`.
 
 ## Testing

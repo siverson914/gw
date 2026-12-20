@@ -51,11 +51,12 @@ import {
   assertIsolatedSession, isSessionWorktree, type RepoKey, type RunResult,
   sessionDir, sessionRepoDir, withRepoLandLock, stagedLinkPaths,
   landTmpRoot, landTmpDir, sweepLandTmp, activityLabel, toolchainArgv,
-  relinkSession, matchingFiles, type RelinkReport,
+  relinkSession, type RelinkReport,
 } from './lib/worktrees.js';
 import { promptBox } from './lib/prompt-box.js';
 import { acquire, release, recordJob, listTurns, turnLine, whereIs, type Held, type TurnMode, type TurnRequest, type TurnView } from './lib/turns.js';
 import { makeEvent, appendEvent, eventsFile, readEvents, parseSince, sessionMatches, logLine, clock, type EventKind, type GwEvent } from './lib/events.js';
+import { readStamp, stampAccepted, workTree, writeStamp, type Stamp } from './lib/stamps.js';
 import { foldTask, STAGE, NEXT, STATE_EVENTS, type Task, type TaskState } from './lib/tasks.js';
 import {
   loadWorkspace, hexAnsi, CONFIG_NAME,
@@ -787,6 +788,10 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
 
   const reuse = mode === 'land' && !flags.noCheck ? await currentSubmit(session, pending) : null;
   if (reuse) log(`reusing the gate gw submit ran at ${clock(reuse.submitAt!)}: nothing has changed since`);
+  // The tree each repo's branch head holds before origin/<base> is merged in: a stamp
+  // made on the branch is for this tree (see the stamp gate below).
+  const branchTrees: Record<string, string> = {};
+  for (const p of pending) branchTrees[p.repo] = await gitOut(p.wt, ['rev-parse', 'HEAD^{tree}']);
   if (!flags.noSync && !reuse) {
     await timed('sync', async () => {
       await syncPending(pending);
@@ -798,6 +803,32 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
   // started is otherwise missing from the worktree and the gate fails on it.
   if (!reuse) logRelink(session, relinkSession(WORKTREES_DIR, session));
 
+  // The stamp gate (README "Stamps"). A repo whose config lists "stamps" skips its gate
+  // when a passing stamp of an accepted command matches the exact tree being landed
+  // (after the merge with origin/<base>). When only the branch's own tree was stamped
+  // and the merge changed it, the repo runs its "stampRecheck" (or its gate) instead.
+  const stamped = new Map<RepoKey, Stamp>();
+  const recheck = new Set<RepoKey>();
+  if (!flags.noCheck && !reuse) {
+    for (const p of pending) {
+      const accepted = REPOS[p.repo].stamps;
+      if (!accepted.length) continue;
+      const tree = await gitOut(p.wt, ['rev-parse', 'HEAD^{tree}']);
+      const s = await readStamp(p.wt, tree);
+      if (s && stampAccepted(s, accepted)) {
+        stamped.set(p.repo, s);
+        log(`[${p.repo}] stamped: ${s.cmd} passed on ${s.machine} at ${clock(s.at)} on this exact tree. Gate not re-run.`);
+        record('gate', session, { repo: p.repo, gate: 'stamp', cmd: s.cmd, ok: true, exit: 0, timed_out: false, duration_ms: 0, tree, machine: s.machine, stamped_at: s.at });
+        continue;
+      }
+      if (s) log(`[${p.repo}] a stamp for this tree exists but doesn't count (${s.result}, ${s.cmd}); running the gate.`);
+      else if (tree !== branchTrees[p.repo] && stampAccepted(await readStamp(p.wt, branchTrees[p.repo]), accepted)) {
+        recheck.add(p.repo);
+        log(`[${p.repo}] the branch was stamped, but merging origin/${REPOS[p.repo].base} changed the tree: ${REPOS[p.repo].stampRecheck ? 'running stampRecheck' : 'running the gate'}.`);
+      } else log(`[${p.repo}] no stamp for this tree; running the gate.`);
+    }
+  }
+
   // 3. Gate ALL changed repos first — one red gate stops everything, nothing merged.
   // Gates take a turn in this machine's queue (lib/turns.ts): a shared turn, so they
   // overlap other builds and gates but never run beside an --alone job (a timing run),
@@ -807,6 +838,7 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
   // "gateLock": "repo" holds one resource per repo instead (a repo's gate waits only for
   // another gate of the SAME repo; a session holds one repo's at a time, so two sessions
   // can't deadlock), and "none" holds no gate resource at all: only the shared turn.
+  // A land whose every repo is stamped, with no session gate or check to run, takes no turn.
   const perRepo = WS.gateLock === 'repo';
   const wsName = path.basename(REPO_ROOT);
   const turnFor = <T>(uses: string[], label: string, fn: () => Promise<T>): Promise<T> =>
@@ -816,9 +848,13 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
     }, (blocking) => log(`[${label}] gate waiting for its turn on this machine, behind:\n    ${blocking.join('\n    ')}`));
   const repoLocked = <T>(repo: string, fn: () => Promise<T>): Promise<T> => perRepo ? turnFor([`gate:${wsName}/${repo}`], repo, fn) : fn();
   const checkResults: Array<{ cmd: string; ok: boolean; duration_ms: number }> = [];
-  if (!flags.noCheck && !reuse) {
+  const sg = WS.sessionGate;
+  const sessionGateDue = !!sg && !pending.some((p) => p.repo === sg.repo) && fs.existsSync(sessionRepoDir(WORKTREES_DIR, session, sg.repo));
+  const toGate = pending.filter((p) => !stamped.has(p.repo) && (REPOS[p.repo].gate || REPOS[p.repo].gateQuick || (recheck.has(p.repo) && REPOS[p.repo].stampRecheck)));
+  const gatesDue = toGate.length > 0 || sessionGateDue || readAcceptance(session).checks.length > 0;
+  if (!flags.noCheck && !reuse && gatesDue) {
     const runGates = async () => {
-      for (const p of pending) {
+      for (const p of toGate) {
         const base = REPOS[p.repo].base;
         // Run the repo's lighter, diff-scoped gate when --quick is passed OR the repo
         // opts in via gateQuickDefault (safe only where something downstream re-runs the
@@ -833,25 +869,20 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
         // names only the new one, so a file moved out of a path a gate cares about (into
         // docs/, say) would hide that the old path changed.
         const changedFiles = (await gitOut(p.wt, ['diff', '--name-only', '--no-renames', `origin/${base}...HEAD`])).split('\n').filter(Boolean);
-        // A change to something many tests depend on (migrations, a shared package,
-        // middleware, package.json) gets the repo's wide gate (e.g. the whole suite),
-        // even under --quick: a diff-scoped run would miss the tests it breaks.
-        const wideHits = REPOS[p.repo].gateWide ? matchingFiles(changedFiles, REPOS[p.repo].gateWideWhen) : [];
-        const wide = wideHits.length ? REPOS[p.repo].gateWide : null;
-        const useQuick = !wide && (flags.quick || REPOS[p.repo].gateQuickDefault) && !flags.full;
+        const recheckCmd = recheck.has(p.repo) ? REPOS[p.repo].stampRecheck : null;
+        const useQuick = !recheckCmd && (flags.quick || REPOS[p.repo].gateQuickDefault) && !flags.full;
         const scoped = useQuick ? REPOS[p.repo].gateQuick : null;
-        const gate = wide ?? scoped ?? REPOS[p.repo].gate;
+        const gate = recheckCmd ?? scoped ?? REPOS[p.repo].gate;
         if (!gate) continue;
-        if (wide) log(`[${p.repo}] ${wideHits.length} changed file(s) need the wide gate (gateWideWhen), e.g. ${wideHits.slice(0, 3).join(', ')}`);
         if (useQuick && !scoped) log(`[${p.repo}] no gateQuick configured, running the full gate.`);
         // GW_GATE_QUICK=1 tells every gate of this `done` that --quick was asked for, so a
         // repo WITHOUT a gateQuick (its full gate runs) can tell that ANOTHER repo's gate
         // in the same session is the light one, and not count on tests that one skipped.
         const gateEnv = { GW_BASE: `origin/${base}`, GW_CHANGED_FILES: changedFiles.join('\n'), GW_GATE_QUICK: flags.quick && !flags.full ? '1' : '' };
-        const label = wide ? 'wide gate' : scoped ? 'quick gate' : 'gate';
+        const label = recheckCmd ? 'stamp recheck' : scoped ? 'quick gate' : 'gate';
         log(`[${p.repo}] ${label}: ${gate.join(' ')} ...`);
         const argv = toolchainArgv(gate, p.wt);
-        const timeoutMs = gateTimeoutMs(wide ? REPOS[p.repo].gateWideTimeoutMs : null);
+        const timeoutMs = gateTimeoutMs();
         let ranMs = 0;
         const g = await repoLocked(p.repo, () => timed(`${label} ${p.repo}`, async () => {
           const t0 = Date.now();
@@ -870,21 +901,18 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
       // Optional session-level gate: catches cross-repo drift a per-repo gate misses
       // (e.g. a generated-doc `--check`). Runs from the configured repo's worktree only
       // when that repo itself was NOT changed (its own gate already covers it).
-      const sg = WS.sessionGate;
-      if (sg && !pending.some((p) => p.repo === sg.repo)) {
+      if (sg && sessionGateDue) {
         const wt = sessionRepoDir(WORKTREES_DIR, session, sg.repo);
-        if (fs.existsSync(wt)) {
-          for (const cmd of sg.commands) {
-            log(`[${sg.repo}] session gate: ${cmd.join(' ')} ...`);
-            const argv = toolchainArgv(cmd, wt);
-            const t0 = Date.now();
-            const d = await repoLocked(sg.repo, () => run(argv[0], argv.slice(1), { cwd: wt, timeoutMs: Math.min(gateTimeoutMs(), 5 * 60_000), onStdout: (s) => process.stderr.write(s) }));
-            record('gate', session, { repo: sg.repo, gate: 'session gate', cmd: cmd.join(' '), ok: !d.timedOut && d.code === 0, exit: d.code, timed_out: d.timedOut, duration_ms: Date.now() - t0 });
-            if (d.timedOut) die(`session gate TIMED OUT after ${fmtMs(Math.min(gateTimeoutMs(), 5 * 60_000))} and was killed (${cmd.join(' ')}). Re-run gw done. Nothing was merged.`);
-            if (d.code !== 0) die(`session gate failed (${cmd.join(' ')}). Fix, commit any regenerated files, then re-run gw done. Nothing was merged.`);
-          }
-          log(`[${sg.repo}] session gate passed.`);
+        for (const cmd of sg.commands) {
+          log(`[${sg.repo}] session gate: ${cmd.join(' ')} ...`);
+          const argv = toolchainArgv(cmd, wt);
+          const t0 = Date.now();
+          const d = await repoLocked(sg.repo, () => run(argv[0], argv.slice(1), { cwd: wt, timeoutMs: Math.min(gateTimeoutMs(), 5 * 60_000), onStdout: (s) => process.stderr.write(s) }));
+          record('gate', session, { repo: sg.repo, gate: 'session gate', cmd: cmd.join(' '), ok: !d.timedOut && d.code === 0, exit: d.code, timed_out: d.timedOut, duration_ms: Date.now() - t0 });
+          if (d.timedOut) die(`session gate TIMED OUT after ${fmtMs(Math.min(gateTimeoutMs(), 5 * 60_000))} and was killed (${cmd.join(' ')}). Re-run gw done. Nothing was merged.`);
+          if (d.code !== 0) die(`session gate failed (${cmd.join(' ')}). Fix, commit any regenerated files, then re-run gw done. Nothing was merged.`);
         }
+        log(`[${sg.repo}] session gate passed.`);
       }
 
       // The task's own checks (gw start --accept-cmd), run from the session folder, so a
@@ -904,16 +932,21 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
     else await turnFor(WS.gateLock === 'none' ? [] : [`gate:${wsName}`], wsName, runGates);
   }
 
+  // What the gate was, for the submit and land events: skipped (--no-check), stamped
+  // (every gated repo stood on a stamp, nothing re-ran) or passed; and the stamps used.
+  const gateWas = flags.noCheck ? 'skipped' : stamped.size && !toGate.length ? 'stamped' : 'passed';
+  const stamps = [...stamped].map(([repo, s]) => ({ repo, tree: s.tree, machine: s.machine, at: s.at, cmd: s.cmd }));
+
   if (mode === 'submit' && !flags.dryRun) {
     const bases: Record<string, string> = {};
     for (const p of pending) bases[p.repo] = await gitOut(p.wt, ['rev-parse', `origin/${REPOS[p.repo].base}`]);
     const acc = readAcceptance(session);
     record('submit', session, {
       heads: await sessionHeads(session), bases, repos: pending.map((p) => p.repo), checks: checkResults,
-      accept: acc.accept, note: flags.note, gate: flags.noCheck ? 'skipped' : 'passed', duration_ms: Date.now() - startedAt,
+      accept: acc.accept, note: flags.note, gate: gateWas, ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt,
     });
     logTimings();
-    log(`${session} submitted${flags.noCheck ? ' (gate skipped)' : ': gate green'} at ${pending.map((p) => p.repo).join(', ')}. Stop here: the lead lands it (gw land ${session}).`);
+    log(`${session} submitted${flags.noCheck ? ' (gate skipped)' : gateWas === 'stamped' ? ': stamped' : ': gate green'} at ${pending.map((p) => p.repo).join(', ')}. Stop here: the lead lands it (gw land ${session}).`);
     emit('NONE');
     return;
   }
@@ -936,7 +969,7 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
   if (landed.length) log(flags.pr ? `PR opened: ${landed.join(', ')}` : `merged + pushed: ${landed.join(', ')}`);
   if (!failed.length) {
     landing = null;
-    record('land', session, { repos: landed, landed: facts, pr: !!flags.pr, gate: flags.noCheck ? 'skipped' : 'passed', duration_ms: Date.now() - startedAt });
+    record('land', session, { repos: landed, landed: facts, pr: !!flags.pr, gate: gateWas, ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt });
   }
   if (failed.length) die(`did NOT land:\n  ${failed.join('\n  ')}\n(any repos listed above as landed are already done; ${session} kept for the rest.)`);
   return finishCd(flags);
@@ -1788,7 +1821,7 @@ async function ghHandle(dir: string): Promise<string> {
 
 // ── run: take a turn on this machine ────────────────────────────────────────
 
-const RUN_USAGE = 'usage: gw run [--alone|--shared] [--use <name>]... [--why <text>] -- <command> [args...]';
+const RUN_USAGE = 'usage: gw run [--alone|--shared] [--use <name>]... [--why <text>] [--stamp] -- <command> [args...]';
 const RESOURCE = /^[A-Za-z0-9][A-Za-z0-9:._/-]{0,79}$/;
 
 // `gw run [--alone|--shared] [--use <name>] [--why <text>] -- <cmd>`: wait for a turn in
@@ -1804,9 +1837,11 @@ async function cmdRun(argv: string[]): Promise<void> {
   let mode: TurnMode | null = null;
   const uses: string[] = [];
   let why = '';
+  let stamp = false;
   for (let i = 0; i < opts.length; i++) {
     const a = opts[i];
-    if (a === '--alone' || a === '--shared') {
+    if (a === '--stamp') stamp = true;
+    else if (a === '--alone' || a === '--shared') {
       const m: TurnMode = a === '--alone' ? 'alone' : 'shared';
       if (mode && mode !== m) die('--alone and --shared contradict each other.');
       mode = m;
@@ -1821,10 +1856,13 @@ async function cmdRun(argv: string[]): Promise<void> {
   const want = mode ?? 'shared';
   // Its events go to the log of the workspace it runs in (none outside one).
   const where = whereIs(process.cwd());
+  // --stamp: the tree the command is about to check, as it is on disk (README "Stamps").
+  const stampAt = stamp ? await stampTarget(where.workspace) : null;
   const { held, done } = await acquireLogged({ mode: want, uses, why: why.slice(0, 200), cmd: cmd.join(' ').slice(0, 300) }, where.workspace, where.session, (blocking) =>
     log(`waiting for a turn on this machine (${[want, ...uses].join(', ')}), behind:\n    ${blocking.join('\n    ')}`));
   if (held.waitedMs >= 1000) log(`turn #${held.turn.id} started after ${fmtMs(held.waitedMs)}`);
   const ownGroup = !process.stdin.isTTY;
+  const runStart = Date.now();
   const child = spawn(cmd[0], cmd.slice(1), { stdio: 'inherit', detached: ownGroup, env: { ...process.env, GW_TURN: held.turn.id } });
   // Pass signals on: to the job's own group, or (in a terminal's foreground group,
   // where Ctrl-C already reached the job) only the ones the terminal didn't send.
@@ -1841,8 +1879,30 @@ async function cmdRun(argv: string[]): Promise<void> {
     child.on('exit', (c, sig) => resolve(c ?? (sig ? 128 + (os.constants.signals[sig] ?? 0) : 1)));
   });
   if (!held.nested) { release(held.turn); done({ exit: code }); }
+  if (stampAt) await stampAfter(stampAt, cmd.join(' '), code, Date.now() - runStart);
   emit('NONE');
   process.exit(code);
+}
+
+/** The repo `gw run --stamp` stamps (the one the cwd is in), its tree before the run,
+ *  and the paths it leaves out (its linkPaths, which never land). */
+async function stampTarget(workspace: string | null): Promise<{ dir: string; tree: string; exclude: string[] }> {
+  const top = await git(process.cwd(), ['rev-parse', '--show-toplevel']);
+  if (top.code !== 0) die('gw run --stamp: not inside a git repo, so there is no tree to stamp.');
+  const dir = top.stdout.trim();
+  let exclude: string[] = [];
+  try { if (workspace) exclude = loadWorkspace(workspace).repos[path.basename(dir)]?.linkPaths ?? []; } catch { /* no config: nothing left out */ }
+  return { dir, tree: await workTree(dir, exclude), exclude };
+}
+/** After the run: stamp the tree with the result, unless the files changed meanwhile
+ *  (then what was checked is no longer what is there, and no stamp is written). */
+async function stampAfter(t: { dir: string; tree: string; exclude: string[] }, cmd: string, code: number, durationMs: number): Promise<void> {
+  try {
+    if ((await workTree(t.dir, t.exclude)) !== t.tree) { log('no stamp: files changed while the command ran, so the result is not for one tree.'); return; }
+    const result = code === 0 ? 'pass' : 'fail';
+    const pushed = await writeStamp(t.dir, { tree: t.tree, result, machine: os.hostname(), at: new Date().toISOString(), cmd, duration_ms: durationMs });
+    log(`stamped ${result} on tree ${t.tree.slice(0, 12)}${pushed ? ' (pushed to origin)' : ' (local only: the push to origin failed)'}`);
+  } catch (e) { log(`no stamp: ${e instanceof Error ? e.message : String(e)}`); }
 }
 
 // ── log: the workspace's history ─────────────────────────────────────────────
@@ -2276,9 +2336,10 @@ const HELP = `gw — Grove Workspace
                                               --quick runs each repo's lighter,
                                               diff-scoped gateQuick; --full forces
                                               the full gate even where a repo
-                                              defaults to quick via gateQuickDefault;
-                                              a changed file matching a repo's
-                                              gateWideWhen runs its gateWide instead)
+                                              defaults to quick via gateQuickDefault.
+                                              A repo with "stamps" skips its gate when
+                                              a passing stamp matches the exact tree
+                                              to land, see gw run --stamp)
   gw done --show                              preview per-repo diff to be landed (read-only)
   gw abort [WT-id] [--yes]                    discard a session's work (shows what's
                                               unlanded first; refuses unlanded work
@@ -2302,11 +2363,15 @@ const HELP = `gw — Grove Workspace
                                               checkout exactly origin/<base>. Removes
                                               sessions with nothing to land, idle 2 days
   gw run [--alone|--shared] [--use name]...   wait for a turn on this machine, run the
-         [--why text] -- <command> [args]     command, give the turn up when it ends.
+         [--why text] [--stamp]               command, give the turn up when it ends.
+         -- <command> [args]
                                               --alone: nothing else queued runs beside it
                                               (timing runs); --shared (default): beside
                                               other shared turns (builds). --use name:
                                               also needs that resource to itself (card).
+                                              --stamp: record the result on the repo's
+                                              tree (refs/gw/stamps/<tree>, pushed to
+                                              origin) so gw done can skip a re-run.
   gw log [--since 24h|7d|date]                the workspace's history, newest last:
          [--session WT-id] [--json]           sessions started, gates passed and failed,
                                               turns waited for and held, lands, failures,

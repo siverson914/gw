@@ -7,9 +7,11 @@
  *
  *   start   a session was created                  title, repos, agent, model, dir
  *   gate    one gate ran in `gw done`              repo, gate, cmd, ok, exit, timed_out, duration_ms
+ *                                                  (gate "stamp": a stamp stood in; tree, machine, stamped_at)
  *   turn    a turn on this machine (gw run, gate)  action (waited|held|released), turn, mode, uses, cmd, ...
  *   land    `gw done` landed the session           repos (names), landed [{repo, sha, commits, files, added, deleted}],
- *                                                  pr, gate (passed|skipped), duration_ms
+ *                                                  pr, gate (passed|stamped|skipped), duration_ms,
+ *                                                  stamps [{repo, tree, machine, at, cmd}] when a stamp stood in
  *   fail    `gw done` stopped                      error
  *   abort   `gw abort` discarded the session       unlanded
  *   submit  `gw submit`: gate green, ready to land heads {repo: sha}, bases {repo: origin sha}, checks, note
@@ -127,6 +129,14 @@ export function dur(ms: unknown): string {
 }
 
 /** What happened, in a few words. */
+/** How a land was gated, for its line: skipped, or the stamps that stood in. */
+function gateNote(d: Record<string, unknown>): string {
+  if (d.gate === 'skipped') return ' (gate skipped)';
+  const stamps = Array.isArray(d.stamps) ? d.stamps as Array<{ machine?: string; at?: string }> : [];
+  if (!stamps.length) return '';
+  return ` (${d.gate === 'stamped' ? 'gate' : 'partly'} stamped: ${stamps.map((x) => `${x.machine ?? '?'} at ${x.at ? clock(x.at) : '?'}`).join(', ')})`;
+}
+
 export function describeEvent(e: GwEvent): string {
   const d = e.details ?? {};
   const s = (k: string): string => (typeof d[k] === 'string' ? d[k] as string : '');
@@ -135,6 +145,7 @@ export function describeEvent(e: GwEvent): string {
       return `started${s('title') ? ` "${s('title')}"` : ''}${Array.isArray(d.repos) ? ` in ${(d.repos as string[]).join(', ')}` : ''}${s('agent') ? ` with ${s('agent')}` : ''}`;
     case 'gate': {
       const what = `${s('repo')} ${s('gate') || 'gate'}`;
+      if (d.gate === 'stamp') return `${s('repo')} stamped: ${s('cmd')} passed on ${s('machine')} at ${clock(s('stamped_at'))}`;
       if (d.ok) return `${what} passed in ${dur(d.duration_ms)}`;
       return `${what} ${d.timed_out ? 'TIMED OUT' : `FAILED (exit ${d.exit ?? '?'})`} after ${dur(d.duration_ms)}: ${s('cmd')}`;
     }
@@ -150,14 +161,14 @@ export function describeEvent(e: GwEvent): string {
       if (!names.length && !facts.length) return 'done: nothing to land';
       const repos = facts.length ? facts : names.map((repo) => ({ repo }) as { repo: string; sha?: string | null; added?: number; deleted?: number });
       const parts = repos.map((r) => `${r.repo}${r.sha ? ` ${r.sha.slice(0, 7)}` : ''}${r.added !== undefined ? ` +${r.added} -${r.deleted ?? 0}` : ''}`);
-      return `${d.pr ? 'PR opened' : 'landed'}: ${parts.join(', ')}${d.duration_ms ? ` in ${dur(d.duration_ms)}` : ''}${d.gate === 'skipped' ? ' (gate skipped)' : ''}`;
+      return `${d.pr ? 'PR opened' : 'landed'}: ${parts.join(', ')}${d.duration_ms ? ` in ${dur(d.duration_ms)}` : ''}${gateNote(d)}`;
     }
     case 'fail':
       return `done FAILED: ${s('error').split('\n')[0]}`;
     case 'abort':
       return 'aborted';
     case 'submit':
-      return `submitted: gate green${Array.isArray(d.checks) && d.checks.length ? `, ${d.checks.length} check(s) passed` : ''}${s('note') ? `: ${s('note')}` : ''}`;
+      return `submitted: ${d.gate === 'stamped' ? 'stamped' : 'gate green'}${Array.isArray(d.checks) && d.checks.length ? `, ${d.checks.length} check(s) passed` : ''}${s('note') ? `: ${s('note')}` : ''}`;
     case 'ask':
       return `asked: ${s('question')}`;
     case 'giveup':

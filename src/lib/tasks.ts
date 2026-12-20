@@ -61,7 +61,7 @@ export function foldTask(id: string, events: GwEvent[]): Task {
     const to = (state: TaskState, text = ''): void => { t.state = state; t.text = text; t.at = e.at; };
     switch (e.event) {
       case 'start': to('working'); break;
-      case 'submit': to('submitted', str(d.note)); t.heads = rec(d.heads); t.bases = rec(d.bases); t.submitAt = e.at; t.gated = d.gate === 'passed'; break;
+      case 'submit': to('submitted', str(d.note)); t.heads = rec(d.heads); t.bases = rec(d.bases); t.submitAt = e.at; t.gated = d.gate === 'passed' || d.gate === 'stamped'; break;
       case 'review': if (d.verdict === 'pass') to('ready', str(d.text)); else to('working', str(d.text)); break;
       case 'ask': to('asking', str(d.question)); break;
       case 'giveup': to('failed', str(d.reason)); break;

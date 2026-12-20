@@ -34,6 +34,7 @@ It has two audiences:
 | `src/lib/worktrees.ts` | git plumbing: session ids (`claimId`, claimed on origin as `refs/gw/ids/<N>`; `parseId`), worktree creation and removal, isolation checks, short locks, namer (`smartSlug`). |
 | `src/lib/turns.ts` | The machine queue behind `gw run` and the gate: one JSON file per turn in `~/.local/share/gw/turns/`, the conflict rule, liveness by pid and start time, nesting through `GW_TURN`. |
 | `src/lib/events.ts` | The workspace's event log (`<root>/.gw/events.jsonl`): the event shape, append (one line per event, rotated past 4 MB), read, and the readable line `gw log` prints. `record()` in gw.ts writes an event and runs the hooks with it. |
+| `src/lib/stamps.ts` | Stamps (README "Stamps"): the tree of the files on disk, writing a stamp to `refs/gw/stamps/<tree>` and pushing it, reading one back from origin, and whether it counts. |
 | `src/lib/prompt-box.ts` | The TTY prompt editor and agent/model/effort picker. |
 | `src/config.ts` | Loads `gw.config.json` and holds the built-in agent presets (`DEFAULT_AGENTS`). |
 | `commands/*.md` | Agent instructions. `gw setup` installs them to `~/.claude/commands/`, and as Codex/agy `SKILL.md`s, replacing `__GW_TSX__` / `__GW_TS__` with this machine's paths. They must never contain a workspace path, and must call gw as `env -u GW_ROOT … gw.ts` (a test enforces this). |
@@ -69,6 +70,7 @@ These exist because each was violated once:
 - **Canonical checkouts only ever move with `--ff-only`,** and gw warns loudly when one is left behind origin.
 - **A turn is held exactly while its work runs.** Never a timer or a heartbeat: liveness is the gw pid or the job's process group, each checked against its start time. A nested request that its turn doesn't cover is refused, never queued behind its own parent.
 - **Every event goes to the log and to the hooks, and neither can fail a command.** A new kind of event is added to `EVENT_KINDS`, the README's event table and `describeEvent`.
+- **A stamp counts only for the exact tree being landed.** The ref name, the stamp commit's tree and its JSON tree must all match the tree after the merge with origin/<base>, the result must be pass, and the command one the repo lists in `stamps`. Never a branch name or a commit id.
 - **A squash commit carries exactly one trailer, `Gw-Session: <id>`,** and no other attribution.
 - **A session number is claimed on origin before it is used** (a create-only push of `refs/gw/ids/<N>`, each claim its own commit), so two machines never hand out the same id. Offline, the id carries the machine's name instead; it never falls back to a bare local number.
 - **The prompt is never `eval`'d.** It travels base64-encoded as one argv word. The launcher argv is newline-joined, because model names can contain spaces.

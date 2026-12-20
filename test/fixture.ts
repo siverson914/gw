@@ -41,9 +41,8 @@ export interface RepoOverrides {
   gate?: string[] | null;
   gateQuick?: string[];
   gateQuickDefault?: boolean;
-  gateWide?: string[];
-  gateWideWhen?: string[];
-  gateWideTimeoutMs?: number;
+  stamps?: string[];
+  stampRecheck?: string[];
   linkPaths?: string[];
   nmScope?: string;
   trackedEnv?: boolean; // seed a TRACKED .env in the initial commit (the linkPath scar case)
@@ -127,7 +126,8 @@ export function writeConfig(root: string, repos: Record<string, RepoOverrides>):
       gate: o.gate ?? null,
       ...(o.gateQuick ? { gateQuick: o.gateQuick } : {}),
       ...(o.gateQuickDefault ? { gateQuickDefault: true } : {}),
-      ...(o.gateWide ? { gateWide: o.gateWide, gateWideWhen: o.gateWideWhen ?? [], gateWideTimeoutMs: o.gateWideTimeoutMs ?? null } : {}),
+      ...(o.stamps ? { stamps: o.stamps } : {}),
+      ...(o.stampRecheck ? { stampRecheck: o.stampRecheck } : {}),
       ...(o.nmScope ? { nmScope: o.nmScope } : {}),
     })),
   };

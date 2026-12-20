@@ -27,12 +27,10 @@ export interface RepoCfg {
   gate: string[] | null;       // fast pre-merge check, run in the worktree; null = none
   gateQuick: string[] | null;  // optional lighter, diff-scoped gate for `gw done --quick`; null = fall back to gate
   gateQuickDefault: boolean;   // run gateQuick by default (no --quick needed); --full forces the full gate anyway
-  gateWide: string[] | null;   // broader gate (e.g. the whole suite) run INSTEAD of gate/gateQuick when a
-                               // changed file matches gateWideWhen, even under --quick; null = never
-  gateWideWhen: string[];      // repo-relative globs (`*`, `**`) that call for gateWide, e.g.
-                               // ["server/src/config/migrations/**", "packages/shared/**"]
-  gateWideTimeoutMs: number | null; // timeout for gateWide (a whole suite outlasts the 25 min default);
-                               // null = the default. GW_GATE_TIMEOUT_MS still overrides every gate.
+  stamps: string[];            // commands whose passing stamp on the exact tree being landed stands in
+                               // for the gate (README "Stamps"), e.g. ["./frag check fast"]; [] = never
+  stampRecheck: string[] | null; // what runs instead of the gate when only the branch was stamped and
+                               // merging origin/<base> changed the tree; null = the gate
   nmScope?: string;            // npm workspace scope (e.g. "@acme") needing a per-worktree node_modules farm
 }
 
@@ -239,9 +237,8 @@ export function loadWorkspace(start = process.cwd()): Workspace {
       gate: r.gate ?? null,
       gateQuick: r.gateQuick ?? null,
       gateQuickDefault: r.gateQuickDefault ?? false,
-      gateWide: r.gateWide ?? null,
-      gateWideWhen: r.gateWideWhen ?? [],
-      gateWideTimeoutMs: r.gateWideTimeoutMs ?? null,
+      stamps: r.stamps ?? [],
+      stampRecheck: r.stampRecheck ?? null,
       nmScope: r.nmScope,
     };
   }
