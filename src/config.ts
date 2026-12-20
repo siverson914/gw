@@ -63,6 +63,8 @@ export interface RawConfig {
   gateLock?: 'workspace' | 'repo' | 'none'; // the gate resource a running gate holds in the machine queue: the
                                        // whole workspace's (default), its own repo's, or none (only a shared turn)
   warnDirs?: WarnDir[];
+  postLand?: string;                   // shell command run from the workspace root after every land that
+                                       // pushed (a release, a deploy); GW_SESSION and GW_LANDED say what landed
   repos: Array<Partial<RepoCfg> & { key: string; dir: string }>;
 }
 
@@ -107,6 +109,7 @@ export interface Workspace {
   sessionGate: SessionGate | null;
   gateLock: 'workspace' | 'repo' | 'none';
   warnDirs: WarnDir[];
+  postLand: string;
   repos: Record<string, RepoCfg>;
   repoKeys: string[];
 }
@@ -304,6 +307,7 @@ export function loadWorkspace(start = process.cwd()): Workspace {
     sessionGate: raw.sessionGate ?? null,
     gateLock: raw.gateLock === 'repo' || raw.gateLock === 'none' ? raw.gateLock : 'workspace',
     warnDirs: raw.warnDirs ?? [],
+    postLand: (raw.postLand ?? '').trim(),
     repos,
     repoKeys: Object.keys(repos),
   };

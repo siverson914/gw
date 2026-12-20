@@ -151,7 +151,7 @@ function die(msg: string): never {
   // A turn held when gw stops here is given up by its process ending: say so first.
   for (const done of [...openTurns].reverse()) done({ failed: true });
   openTurns.clear();
-  if (landing) { const id = landing; landing = null; record('fail', id, { error: msg.slice(0, 2000) }); }
+  if (landing) { const id = landing; record('fail', id, { error: msg.slice(0, 2000) }); landing = null; }
   process.exit(1);
 }
 
@@ -169,11 +169,14 @@ function die(msg: string): never {
 // can never change what gw does: a missing, slow or failing hook is logged and ignored.
 // The dir is per machine, not per workspace: GW_HOOKS_DIR, else ~/.local/share/gw/hooks.
 let landing: string | null = null; // the session `gw done` is landing, for a `fail` event
+let fetchedLand = false; // that land is of a branch fetched from origin (gw land --fetch)
 const openTurns = new Set<(extra?: Record<string, unknown>) => void>(); // logged turns held now, released by die()
 function hooksDir(): string { return process.env.GW_HOOKS_DIR || path.join(os.homedir(), '.local', 'share', 'gw', 'hooks'); }
 /** Log one event in the workspace at `root` and tell the hooks. Never fails a command. */
 function record(event: EventKind, session: string | null, details: Record<string, unknown>, root: string | null = REPO_ROOT ?? null): void {
   if (!root) return;
+  // A fetched land's events say so: what went wrong goes back to the builder who pushed it.
+  if (fetchedLand && session === landing) details = { ...details, fetched: true };
   const e = makeEvent(root, event, session, details);
   if (!appendEvent(root, e)) log(`could not write the event log ${eventsFile(root)}`);
   fireHook(e, root);
@@ -716,6 +719,10 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
   // compose a real commit message. Nothing is staged permanently, gated, or merged.
   if (flags.show) return showSessionDiff(session, branch);
   if (!flags.dryRun && mode === 'land') landing = session; // any die() from here on fires the `fail` hook
+  if (flags.fetch) {
+    if (mode !== 'land') die('--fetch is for gw land: it lands a branch another machine pushed.');
+    await fetchSession(session);
+  }
 
   // Reap any ephemeral land worktrees a crashed `gw done` left behind, in every repo.
   for (const repo of REPO_KEYS) await sweepLandTmp(REPOS[repo].dir);
@@ -957,6 +964,7 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
       heads: await sessionHeads(session), bases, repos: pending.map((p) => p.repo), checks: checkResults,
       accept: acc.accept, note: flags.note, gate: gateWas, ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt,
     });
+    await pushBranch(session, pending);
     logTimings();
     log(`${session} submitted${flags.noCheck ? ' (gate skipped)' : gateWas === 'stamped' ? ': stamped' : ': gate green'} at ${pending.map((p) => p.repo).join(', ')}. Stop here: the lead lands it (gw land ${session}).`);
     emit('NONE');
@@ -984,7 +992,74 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
     record('land', session, { repos: landed, landed: facts, pr: !!flags.pr, gate: gateWas, ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt });
   }
   if (failed.length) die(`did NOT land:\n  ${failed.join('\n  ')}\n(any repos listed above as landed are already done; ${session} kept for the rest.)`);
+  if (!flags.pr) await dropPushedBranch(session);
+  if (!flags.pr && landed.length && WS.postLand) await postLand(session, landed);
   return finishCd(flags);
+}
+
+// ── landing a branch another machine pushed (gw land --fetch) ──
+// A builder on one machine runs gw submit, which pushes gw/<id>. The project's land
+// machine runs `gw land <id> --fetch`: it makes (or, for one it made before, resets) a
+// session here from origin's gw/<id>, then lands it as usual: merge origin/<base> in,
+// stamp gate or gate, squash-merge, push, postLand. Only git connects the machines.
+// The `.gw-fetched` marker says the session holds nothing but what origin has, so a
+// retry may reset it to the builder's newer push.
+
+async function fetchSession(session: string): Promise<void> {
+  if (!parseId(session)) die(`--fetch needs the session's folder name (WT-123-slug), not "${session}".`);
+  const branch = `gw/${session}`;
+  const dir = sessionDir(WORKTREES_DIR, session);
+  const marker = path.join(dir, '.gw-fetched');
+  if (fs.existsSync(dir) && !fs.existsSync(marker)) die(`${session} is a session of this machine, not a fetched one: land it without --fetch.`);
+  const found: Record<string, string> = {};
+  for (const repo of REPO_KEYS) {
+    const f = await git(REPOS[repo].dir, ['fetch', '-q', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+    if (f.code === 0) found[repo] = await gitOut(REPOS[repo].dir, ['rev-parse', `refs/remotes/origin/${branch}`]);
+  }
+  if (!Object.keys(found).length) die(`${branch} is not on origin in any repo: the builder runs gw submit, which pushes it. Nothing was merged.`);
+  try { await ensureSession(WORKTREES_DIR, session, branch, REPO_KEYS); } catch (e) { die(e instanceof Error ? e.message : String(e)); }
+  await assertIsolatedSession(WORKTREES_DIR, session, REPO_KEYS);
+  fs.writeFileSync(marker, `fetched from origin ${branch}\n`);
+  for (const repo of REPO_KEYS) {
+    const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
+    await git(wt, ['merge', '--abort']); // a conflict an earlier try left
+    const to = found[repo] ?? `origin/${REPOS[repo].base}`;
+    const r = await git(wt, ['reset', '-q', '--hard', to]);
+    if (r.code !== 0) die(`[${repo}] could not set ${wt} to ${to}: ${r.stderr.trim()}`);
+    if (found[repo]) log(`[${repo}] fetched ${branch} at ${found[repo]}`);
+  }
+  fetchedLand = true;
+}
+
+/** gw submit pushes the session's branch, so the project's land machine can fetch it. */
+async function pushBranch(session: string, pending: Pending[]): Promise<void> {
+  for (const p of pending) {
+    const r = await git(p.wt, ['push', '-q', '-f', 'origin', `HEAD:refs/heads/gw/${session}`]);
+    if (r.code !== 0) log(`[${p.repo}] could not push gw/${session} (a land on another machine needs it; gw submit again to retry): ${r.stderr.trim().split('\n').pop()}`);
+  }
+}
+
+/** After a land, the pushed gw/<id> branch (gw submit's) has done its job. */
+async function dropPushedBranch(session: string): Promise<void> {
+  const ref = `refs/remotes/origin/gw/${session}`;
+  for (const repo of REPO_KEYS) {
+    const dir = REPOS[repo].dir;
+    if ((await git(dir, ['rev-parse', '--verify', '-q', ref])).code !== 0) continue;
+    const r = await git(dir, ['push', '-q', 'origin', '--delete', `gw/${session}`]);
+    if (r.code !== 0) await git(dir, ['update-ref', '-d', ref]); // already gone on origin
+  }
+}
+
+/** The workspace's postLand (a release, a deploy), after a land that pushed. The land
+ *  stands either way; a failure exits non-zero with a line that says so. */
+async function postLand(session: string, landed: string[]): Promise<void> {
+  const cmd = WS.postLand;
+  log(`postLand: ${cmd} ...`);
+  const t0 = Date.now();
+  const r = await run('bash', ['-lc', cmd], { cwd: REPO_ROOT, timeoutMs: gateTimeoutMs(), env: { GW_SESSION: session, GW_LANDED: landed.join(' ') }, onStdout: (s) => process.stderr.write(s) });
+  if (r.stderr.trim()) process.stderr.write(r.stderr.trim().split('\n').slice(-40).join('\n') + '\n');
+  if (r.timedOut || r.code !== 0) die(`landed ${session}, but postLand ${r.timedOut ? 'TIMED OUT' : `failed (exit ${r.code})`} after ${fmtMs(Date.now() - t0)}: ${cmd}`);
+  log(`postLand passed in ${fmtMs(Date.now() - t0)}.`);
 }
 
 // ── tasks: states, and the builder's and lead's verbs (docs/spec-task-flow.md) ──
@@ -2250,7 +2325,7 @@ interface Flags {
   accept: string[]; acceptCmds: string[]; positionals: string[]; timeout: string; after: string; note: string;
   prompt: string | null; name: string; since: string; sessionFilter: string; version: boolean;
   message: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
-  permissionMode: string; unknown: string[];
+  permissionMode: string; fetch: boolean; unknown: string[];
 }
 function parseFlags(argv: string[]): Flags {
   const f: Flags = {
@@ -2260,7 +2335,7 @@ function parseFlags(argv: string[]): Flags {
     herdr: false, noHerdr: false, noDeliver: false,
     accept: [], acceptCmds: [], positionals: [], timeout: '', after: '', note: '',
     prompt: null, name: '', since: '', sessionFilter: '', version: false,
-    message: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', unknown: [],
+    message: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', fetch: false, unknown: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -2301,6 +2376,7 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--model') f.model = argv[++i] ?? '';
     else if (a === '--effort') f.effort = argv[++i] ?? '';
     else if (a === '--permission-mode') f.permissionMode = argv[++i] ?? '';
+    else if (a === '--fetch') f.fetch = true;
     else if (a === '-m' || a === '--message') f.message = argv[++i] ?? '';
     else if (a === '-h' || a === '--help') f.help = true;
     else if (!a.startsWith('-')) { f.positionals.push(a); if (!f.session) f.session = a; } // positional: session-id for start(resume)/done/abort, ids and text for the task verbs
@@ -2371,6 +2447,10 @@ const HELP = `gw — Grove Workspace
   gw wait [WT-id...] [--timeout 30m]          block until a task changes state, or its
           [--after time] [--json]             agent stalls, or the timeout (max 4h)
   gw land [WT-id] ...                         gw done; reuses a current submit's gate
+  gw land <WT-id> --fetch                     land a session another machine pushed
+                                              (gw submit pushes gw/<id>): fetch it into
+                                              a session here, then land it as above.
+                                              "postLand" in config runs after any land
   gw start ... --accept "<text>"              acceptance criteria for the task's prompt;
                --accept-cmd "<command>"       checks gw submit runs (both repeatable)
   gw preflight [--json] (or gw ready)         safe to deploy? Nothing unlanded, every

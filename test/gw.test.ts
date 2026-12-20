@@ -1675,3 +1675,85 @@ test('start --permission-mode replaces the launcher\'s mode (claude), and is ref
   assert.match(bad.stderr, /--permission-mode is for claude/);
   assert.ok(!fs.existsSync(path.join(fx.root, '.worktrees', 'WT-002-pmc')), 'no session on a refused mode');
 });
+
+// ── land --fetch: the project's land machine lands what a builder elsewhere pushed ──
+
+test('land --fetch lands a branch another machine submitted, then runs postLand and drops the pushed branch', async () => {
+  const fx = makeFixture({ repos: { a: {}, b: {} } });
+  const lander = cloneWorkspace(fx);
+  const cfg = JSON.parse(fs.readFileSync(path.join(lander.root, 'gw.config.json'), 'utf8'));
+  const out = path.join(lander.root, 'released');
+  cfg.postLand = `echo "$GW_SESSION $GW_LANDED" > ${out}`;
+  fs.writeFileSync(path.join(lander.root, 'gw.config.json'), JSON.stringify(cfg));
+
+  const id = await scripted(fx, 'remote');
+  // Not submitted yet: nothing on origin to fetch.
+  let r = await gw(lander, ['land', id, '--fetch']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /is not on origin in any repo: the builder runs gw submit/);
+  assert.equal(fs.existsSync(lander.sessionDir(id)), false);
+
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'remote.txt'), 'x\n');
+  r = await gw(fx, ['submit'], { cwd: fx.wt(id, 'a') });
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(git(fx.origin('a'), ['rev-parse', `gw/${id}`]), 'submit pushes the branch');
+
+  r = await gw(lander, ['land', id, '--fetch', '-m', 'feat: remote']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, new RegExp(`\\[a\\] fetched gw/${id} at [0-9a-f]{40}`));
+  assert.match(r.stderr, /merged \+ pushed: a/);
+  assert.match(r.stderr, /postLand passed/);
+  assert.equal(fs.readFileSync(out, 'utf8').trim(), `${id} a`);
+  assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'feat: remote');
+  assert.equal(execFileSync('git', ['-C', fx.origin('a'), 'branch', '--list', `gw/${id}`], { encoding: 'utf8' }).trim(), '', 'the pushed branch is gone');
+  assert.equal(fs.existsSync(lander.sessionDir(id)), false);
+});
+
+test('land --fetch on a conflict keeps nothing of its own: the builder fixes and submits again, and the retry lands', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const lander = cloneWorkspace(fx);
+  const id = await scripted(fx, 'clash');
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'README.md'), 'mine\n');
+  assert.equal((await gw(fx, ['submit'], { cwd: fx.wt(id, 'a') })).code, 0);
+  // main moves under it
+  fs.writeFileSync(path.join(fx.co('a'), 'README.md'), 'theirs\n');
+  git(fx.co('a'), ['commit', '-qam', 'theirs']);
+  git(fx.co('a'), ['push', '-q', 'origin', 'main']);
+
+  let r = await gw(lander, ['land', id, '--fetch']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /conflicts with this branch/);
+  const fail = fs.readFileSync(path.join(lander.root, '.gw', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).find((e) => e.event === 'fail');
+  assert.equal(fail.details.fetched, true, 'a fetched land says so: Control sends it back to the builder');
+  assert.ok(fs.existsSync(path.join(lander.sessionDir(id), '.gw-fetched')));
+
+  // The builder resolves and submits again; the retry resets to the new push.
+  git(fx.wt(id, 'a'), ['fetch', '-q', 'origin', 'main']);
+  try { git(fx.wt(id, 'a'), ['merge', '-q', 'origin/main']); } catch { /* the conflict */ }
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'README.md'), 'both\n');
+  git(fx.wt(id, 'a'), ['commit', '-qam', 'resolve']);
+  assert.equal((await gw(fx, ['submit'], { cwd: fx.wt(id, 'a') })).code, 0);
+  r = await gw(lander, ['land', id, '--fetch']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(git(fx.origin('a'), ['show', 'main:README.md']), 'both');
+
+  // A session of the lander's own is never reset by --fetch.
+  const own = await scripted(lander, 'own');
+  r = await gw(lander, ['land', own, '--fetch']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /is a session of this machine, not a fetched one/);
+});
+
+test('postLand failing says the land stands and exits non-zero', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const cfg = JSON.parse(fs.readFileSync(path.join(fx.root, 'gw.config.json'), 'utf8'));
+  cfg.postLand = 'echo nope >&2; exit 3';
+  fs.writeFileSync(path.join(fx.root, 'gw.config.json'), JSON.stringify(cfg));
+  const id = await scripted(fx, 'rel');
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'rel.txt'), 'x\n');
+  const r = await gw(fx, ['land', id]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /merged \+ pushed: a/);
+  assert.match(r.stderr, new RegExp(`landed ${id}, but postLand failed \\(exit 3\\)`));
+  assert.match(r.stderr, /nope/);
+});
