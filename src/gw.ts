@@ -278,26 +278,29 @@ function wrapPrompt(id: string, prompt: string, accept: string[] = [], checks: s
   return lines.join('\n');
 }
 
-// Agents record MCP-server approval per absolute project path, so every fresh session
-// worktree (a brand-new path it's never seen) would re-prompt to approve servers on
-// launch. Pre-seed the session's local settings with the servers declared in the root
-// .mcp.json so the launch is silent. Merge, never clobber. (Claude-specific, but inert
-// when there's no .mcp.json or no .claude consumer.)
-function seedMcpApproval(dir: string): void {
-  let servers: string[];
-  try {
-    const mcp = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.mcp.json'), 'utf-8'));
-    servers = Object.keys(mcp.mcpServers ?? {});
-  } catch { return; }  // no/unreadable .mcp.json → nothing to approve
-  if (!servers.length) return;
-  const dotClaude = path.join(dir, '.claude');
-  const file = path.join(dotClaude, 'settings.local.json');
+// The session folder's own Claude settings (<session>/.claude/settings.local.json),
+// merged, never clobbered, on every start and resume. Claude Code reads project settings
+// from the folder it starts in and NOT from its parents (checked 2026-12-20: a hook in the
+// workspace's .claude never ran for an agent started in .worktrees/<id>/), so the write
+// guard setup puts at the workspace root never reached a session agent. It goes here too.
+// Also: agents record MCP-server approval per absolute project path, so every fresh
+// session (a path never seen) would re-prompt; the servers in the root .mcp.json are
+// pre-approved here so the launch is silent.
+function seedSessionSettings(dir: string): void {
+  const file = path.join(dir, '.claude', 'settings.local.json');
   let settings: Record<string, unknown> = {};
-  try { settings = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch { /* none yet */ }
-  const enabled = new Set(Array.isArray(settings.enabledMcpjsonServers) ? settings.enabledMcpjsonServers as string[] : []);
-  for (const s of servers) enabled.add(s);
-  settings.enabledMcpjsonServers = [...enabled];
-  fs.mkdirSync(dotClaude, { recursive: true });
+  try { settings = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch (e) {
+    if (fs.existsSync(file)) { log(`!! ${file} is not valid JSON; left as it is (no write guard in this session): ${e instanceof Error ? e.message : String(e)}`); return; }
+  }
+  let servers: string[] = [];
+  try { servers = Object.keys(JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.mcp.json'), 'utf-8')).mcpServers ?? {}); } catch { /* none */ }
+  if (servers.length) {
+    const enabled = new Set(Array.isArray(settings.enabledMcpjsonServers) ? settings.enabledMcpjsonServers as string[] : []);
+    for (const s of servers) enabled.add(s);
+    settings.enabledMcpjsonServers = [...enabled];
+  }
+  addGuard(settings);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
 }
 
@@ -627,7 +630,7 @@ async function cmdStart(flags: Flags): Promise<void> {
     const agent = WS.agents[selected.agent];
     const desc = describeSelection(selected);
     log(`resuming ${resumeId} with ${selected.agent}${desc ? ` (${desc})` : ''}`);
-    if (selected.agent === 'claude') seedMcpApproval(sessionDir(WORKTREES_DIR, resumeId));
+    if (selected.agent === 'claude') seedSessionSettings(sessionDir(WORKTREES_DIR, resumeId));
     const base = flags.noContinue ? agent.launcher : agent.resumeLauncher;
     const argv = launchArgv(agent, base, selected);
     if (noLaunch(flags)) { reportSession(flags, resumeId, selected, argv, true); return; }
@@ -677,7 +680,7 @@ async function cmdStart(flags: Flags): Promise<void> {
   writeSessionMarker(id, slug, prompt, herdr ? 'herdr' : noLaunch(flags) ? 'scripted' : 'terminal', flags.accept, flags.acceptCmds);
   const desc = describeSelection(selected);
   log(`started ${id} (gw/${id}) across ${REPO_KEYS.join(', ')} with ${agentKey}${desc ? ` on ${desc}` : ''}`);
-  if (agentKey === 'claude') seedMcpApproval(sessionDir(WORKTREES_DIR, id));
+  if (agentKey === 'claude') seedSessionSettings(sessionDir(WORKTREES_DIR, id));
   const launcher = withPermissionMode(launchArgv(agent, agent.launcher, selected), agentKey, flags.permissionMode);
   record('start', id, { ...(flags.accept.length || flags.acceptCmds.length ? { accept: flags.accept, checks: flags.acceptCmds } : {}), title: slug, number: claim.n, claimed: claim.via, ...(claim.reason ? { claim_note: claim.reason } : {}), dir: sessionDir(WORKTREES_DIR, id), repos: REPO_KEYS, agent: agentKey, model: model ?? null, launch: herdr ? 'herdr' : noLaunch(flags) ? 'scripted' : 'terminal' });
   if (noLaunch(flags)) { reportSession(flags, id, selected, launcher, false); return; }
@@ -713,7 +716,14 @@ function fmtMs(ms: number): string {
 // and including the gates, then record a `submit` event instead of landing: the heads it
 // gated, origin/<base> per repo, the checks. A land that finds that submit still current
 // (same heads, nothing uncommitted, origin/<base> unmoved) lands without gating again.
-async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<void> {
+//
+// What is pushed is what the gate ran on: when origin/<base> moved after the sync, the
+// squash (or the rebase after a rejected push) holds a tree no gate saw. Then nothing of
+// that repo is pushed, and the whole land runs again (merge origin/<base> in, stamp or
+// gate, land), LAND_ROUNDS times at most. A repo that already landed in an earlier round
+// has nothing left to squash and is skipped.
+const LAND_ROUNDS = 3;
+async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1): Promise<void> {
   const session = resolveSession(flags);
   if (!session) die(`no gw session: run ${mode === 'submit' ? 'gw submit' : '/done'} from inside a session worktree, or pass the session id (gw ${mode} WT-NNN).`);
   const branch = `gw/${session}`;
@@ -785,7 +795,15 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
     }
   }
 
-  if (!pending.length && mode === 'submit') die(`nothing to submit in ${session}: no changes against origin/<base>.`);
+  // A task may end with nothing to land (an investigation, a question answered): its
+  // result is then the note, and it must have one.
+  if (!pending.length && mode === 'submit') {
+    if (!flags.note.trim()) die(`${session} has no changes against origin/<base>. If the work was to find something out, submit the answer: gw submit --note "<what you found>". If you expected changes, check that you edited the files under ${sessionDir(WORKTREES_DIR, session)}.`);
+    if (!flags.dryRun) record('submit', session, { heads: await sessionHeads(session), bases: {}, repos: [], checks: [], accept: readAcceptance(session).accept, note: flags.note, gate: 'none' });
+    log(`${session} submitted with no changes; its note is the result. Stop here: the lead closes it (gw land ${session}).`);
+    emit('NONE');
+    return;
+  }
   if (!pending.length) {
     log(`nothing to merge in ${session}.`);
     await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
@@ -863,6 +881,7 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
   // A land whose every repo is stamped, with no session gate or check to run, takes no turn.
   const perRepo = WS.gateLock === 'repo';
   const wsName = path.basename(REPO_ROOT);
+  const gatedHeads = await sessionHeads(session); // what the gates (and stamps) vouch for
   const turnFor = <T>(uses: string[], label: string, fn: () => Promise<T>): Promise<T> =>
     withLoggedTurn({ mode: 'shared', uses, why: `gw done ${session}`, cmd: `gate ${label}` }, session, (h) => {
       if (h.waitedMs >= 1000) timings.push(`turn wait ${label} ${fmtMs(h.waitedMs)}`);
@@ -952,6 +971,13 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
     };
     if (perRepo) await runGates();
     else await turnFor(WS.gateLock === 'none' ? [] : [`gate:${wsName}`], wsName, runGates);
+    // An agent that went on committing or editing while the gate ran (or a gate that
+    // rewrote files) leaves something here the gate did not test.
+    const now = await sessionHeads(session);
+    const movedHeads = REPO_KEYS.filter((k) => gatedHeads[k] !== now[k]);
+    const verb = mode === 'submit' ? 'submitted' : 'merged';
+    if (movedHeads.length) die(`[${movedHeads.join(', ')}] new commits were made while the gate ran, so it did not test them. Run it again. Nothing was ${verb}.`);
+    if (mode === 'submit' && await sessionChanged(session)) die(`files changed while the gate ran (by the gate itself, or an edit), so it did not test what is here now: see git status. Commit or ignore them, then run gw submit again. Nothing was submitted.`);
   }
 
   // What the gate was, for the submit and land events: skipped (--no-check), stamped
@@ -964,7 +990,7 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
     for (const p of pending) bases[p.repo] = await gitOut(p.wt, ['rev-parse', `origin/${REPOS[p.repo].base}`]);
     const acc = readAcceptance(session);
     record('submit', session, {
-      heads: await sessionHeads(session), bases, repos: pending.map((p) => p.repo), checks: checkResults,
+      heads: gatedHeads, bases, repos: pending.map((p) => p.repo), checks: checkResults,
       accept: acc.accept, note: flags.note, gate: gateWas, ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt,
     });
     await pushBranch(session, pending);
@@ -980,12 +1006,25 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land'): Promise<
 
   // 4. Land each changed repo independently (separate git repos can't be atomic);
   // report per repo. Only tear the session down if EVERY repo landed.
-  const landed: string[] = [], failed: string[] = [];
+  const landed: string[] = [], failed: string[] = [], moved: string[] = [];
   const facts: LandFacts[] = [];
+  // --no-check and --no-sync ask for a land no gate vouches for; a PR is gated again by review.
+  const strict = !flags.noCheck && !flags.noSync && !flags.pr;
   for (const p of pending) {
-    const r = await timed(`land ${p.repo}`, () => landRepo(p, flags));
-    (r.ok ? landed : failed).push(r.ok ? p.repo : `${p.repo}: ${r.reason}`);
+    const r = await timed(`land ${p.repo}`, () => landRepo(p, flags, strict));
+    if (r.moved) moved.push(p.repo);
+    else (r.ok ? landed : failed).push(r.ok ? p.repo : `${p.repo}: ${r.reason}`);
     if (r.ok && r.facts) facts.push(r.facts);
+  }
+  if (moved.length) {
+    const what = `[${moved.join(', ')}] origin moved after the gate, so the result is not what it tested`;
+    if (!failed.length && round < LAND_ROUNDS) {
+      logTimings();
+      if (landed.length) log(`merged + pushed: ${landed.join(', ')}`);
+      log(`${what}: merging it in and checking again (round ${round + 1} of ${LAND_ROUNDS}) ...`);
+      return cmdDone(flags, mode, round + 1);
+    }
+    failed.push(...moved.map((r) => `${r}: origin/${REPOS[r].base} moved after the gate in each of ${LAND_ROUNDS} rounds; nothing untested was pushed. Run it again.`));
   }
   if (!failed.length) await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
   logTimings();
@@ -1111,7 +1150,7 @@ async function currentSubmit(session: string, pending: Pending[]): Promise<Task 
   for (const p of pending) {
     const base = REPOS[p.repo].base;
     if (!t.heads[p.repo] || t.heads[p.repo] !== await gitOut(p.wt, ['rev-parse', 'HEAD'])) return null;
-    await git(p.wt, ['fetch', 'origin', base]);
+    if ((await git(p.wt, ['fetch', 'origin', base])).code !== 0) return null; // can't tell whether it moved
     if (t.bases[p.repo] !== await gitOut(p.wt, ['rev-parse', `origin/${base}`])) return null;
   }
   return t;
@@ -1122,7 +1161,8 @@ async function currentSubmit(session: string, pending: Pending[]): Promise<Task 
 function sessionAndText(flags: Flags, verb: string): { session: string; text: string } {
   const words = [...flags.positionals];
   let session: string | null = null;
-  const first = words[0] ? parseId(words[0]) : null;
+  // Only a bare id counts: a question may well start with one ("WT-040 is broken too?").
+  const first = words[0] && !/\s/.test(words[0]) ? parseId(words[0]) : null;
   if (first) {
     const hit = listSessions(WORKTREES_DIR).find((s) => parseId(s) === first);
     if (hit) { session = hit; words.shift(); }
@@ -1395,7 +1435,9 @@ async function syncUnchanged(session: string, branch: string, pending: Pending[]
 // What a land did in one repo, for the `land` event: the commit it pushed, how many
 // of the session's own commits it squashed, and its size.
 interface LandFacts { repo: string; sha: string | null; commits: number; files: number; added: number; deleted: number }
-async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason?: string; facts?: LandFacts }> {
+// strict: push only the tree the gate ran on (the worktree's HEAD after the sync), and
+// return `moved` when origin/<base> no longer allows that.
+async function landRepo(p: Pending, flags: Flags, strict: boolean): Promise<{ ok: boolean; moved?: boolean; reason?: string; facts?: LandFacts }> {
   const mainDir = REPOS[p.repo].dir;
   const base = REPOS[p.repo].base;
   // No -m: the session's own summary (lib/message.ts), never a list of files.
@@ -1429,11 +1471,15 @@ async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason
     // Squash the branch onto origin/<base>, run the repo's landHook, commit. Built as one
     // step so a push that loses the race rebuilds on the new origin/<base> (the hook's
     // files, a version number say, are then worked out again rather than rebased).
-    const build = async (): Promise<{ ok: boolean; empty?: boolean; reason?: string }> => {
+    // strict: the squash (before the landHook adds its files) must be the tree the gate
+    // ran on, the worktree's HEAD after the sync; `moved` when origin/<base> moved since.
+    const gated = await gitOut(p.wt, ['rev-parse', 'HEAD^{tree}']);
+    const build = async (): Promise<{ ok: boolean; empty?: boolean; moved?: boolean; reason?: string }> => {
       const sq = await git(tmp, ['merge', '--squash', p.branch]);
       if (sq.code !== 0) return { ok: false, reason: `squash conflict — rebase the worktree: cd ${p.wt}; git fetch origin ${base}; git rebase origin/${base}` };
       // Empty squash = branch already on <base> / no net change. Nothing to land — success.
       if (!(await gitOut(tmp, ['status', '--porcelain']))) return { ok: true, empty: true };
+      if (strict && (await gitOut(tmp, ['write-tree'])) !== gated) return { ok: false, moved: true };
       const hook = REPOS[p.repo].landHook;
       if (hook) {
         log(`[${p.repo}] landHook: ${hook.join(' ')} ...`);
@@ -1451,18 +1497,20 @@ async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason
       return { ok: true };
     };
     const built = await build();
-    if (!built.ok) return { ok: false, reason: built.reason };
+    if (!built.ok) return { ok: false, moved: built.moved, reason: built.reason };
     if (built.empty) { log(`[${p.repo}] already up to date with origin/${base} — nothing to land.`); return { ok: true }; }
     const commits = parseInt(await gitOut(mainDir, ['rev-list', '--count', '--no-merges', `origin/${base}..${p.branch}`]) || '0', 10);
     const rebuild = REPOS[p.repo].landHook ? async (): Promise<string | null> => {
       if ((await git(tmp, ['reset', '-q', '--hard', `origin/${base}`])).code !== 0) return `could not reset the land checkout to origin/${base}`;
       const b = await build();
-      return !b.ok ? b.reason ?? 'rebuild failed' : b.empty ? `origin/${base} already has this change` : null;
+      return b.moved ? MOVED : !b.ok ? b.reason ?? 'rebuild failed' : b.empty ? `origin/${base} already has this change` : null;
     } : undefined;
+    // After a rebase (no landHook, so HEAD's tree is the squash): still what the gate ran on?
+    const isGated = async (): Promise<boolean> => !strict || (await gitOut(tmp, ['rev-parse', 'HEAD^{tree}'])) === gated;
 
     return await withRepoLandLock(mainDir, async () => {
-      const pushed = await pushWithRetry(tmp, flags, base, rebuild);
-      if (!pushed.ok) return { ok: false, reason: pushed.reason };
+      const pushed = await pushWithRetry(tmp, flags, base, isGated, rebuild);
+      if (!pushed.ok) return { ok: false, moved: pushed.moved, reason: pushed.reason };
       await fastForwardCanonical(mainDir, base); // keep the shared checkout current; best-effort
       const sha = (await gitOut(tmp, ['rev-parse', 'HEAD'])) || null;
       const st = (await gitOut(tmp, ['diff', '--shortstat', 'HEAD~1', 'HEAD']));
@@ -1496,9 +1544,12 @@ function pushErrTail(r: { stdout: string; stderr: string }): string {
   return '\n' + msg.split('\n').map((l) => `    ${l}`).join('\n');
 }
 
-/** `rebuild`, when given (a repo with a landHook), replaces the rebase on a retry: it
- *  builds the land commit again on the new origin/<base> and returns a reason on failure. */
-async function pushWithRetry(tmp: string, flags: Flags, base: string, rebuild?: () => Promise<string | null>): Promise<{ ok: boolean; reason?: string }> {
+// `still`: whether the rebased result may be pushed (it is the tree the gate ran on).
+// `rebuild`, when given (a repo with a landHook), replaces the rebase on a retry: it builds
+// the land commit again on the new origin/<base> and returns a reason on failure, or MOVED
+// when the new squash is not what the gate ran on.
+const MOVED = '\0moved';
+async function pushWithRetry(tmp: string, flags: Flags, base: string, still: () => Promise<boolean>, rebuild?: () => Promise<string | null>): Promise<{ ok: boolean; moved?: boolean; reason?: string }> {
   let last: RunResult | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     if (!(attempt === 0 && flags.simulatePushReject)) {
@@ -1515,10 +1566,12 @@ async function pushWithRetry(tmp: string, flags: Flags, base: string, rebuild?: 
     await git(tmp, ['fetch', 'origin', base]);
     if (rebuild) {
       const why = await rebuild();
+      if (why === MOVED) return { ok: false, moved: true };
       if (why) return { ok: false, reason: `${base} moved under us and building the land again failed: ${why}` };
       continue;
     }
     if ((await git(tmp, ['rebase', `origin/${base}`])).code !== 0) { await git(tmp, ['rebase', '--abort']); return { ok: false, reason: `${base} moved under us and the rebase conflicted — rerun gw done.` }; }
+    if (!(await still())) return { ok: false, moved: true };
   }
   return { ok: false, reason: `push failed.${last ? pushErrTail(last) : ''}` };
 }
@@ -1690,25 +1743,27 @@ function installAgentGuidance(): void {
 
 // Install the write guard (hooks/guard.mjs) as a PreToolUse hook in the workspace's
 // .claude/settings.json, merged in place: other hooks and settings are kept, and an
-// existing gw guard entry is refreshed rather than duplicated. Project-level, so it
-// covers every Claude session started anywhere in the workspace, worktrees included.
+// existing gw guard entry is refreshed rather than duplicated. That covers Claude sessions
+// started at the workspace root; seedSessionSettings puts the same entry in each session.
 const GUARD_MATCHER = 'Write|Edit|MultiEdit|NotebookEdit|Bash'; // Bash: npm install inside a worktree
+/** Put gw's guard entry in a Claude settings object (replacing an older one). Whether it changed. */
+function addGuard(settings: Record<string, unknown>): boolean {
+  type HookEntry = { matcher?: string; hooks?: Array<{ type: string; command: string }> };
+  const hooks = (settings.hooks ??= {}) as Record<string, HookEntry[]>;
+  const pre = hooks.PreToolUse ?? [];
+  const command = `node "${path.join(GW_HOME, 'hooks', 'guard.mjs')}"`;
+  const isGuard = (e: HookEntry) => e.hooks?.some((h) => h.command.includes('guard.mjs'));
+  const next = [...pre.filter((e) => !isGuard(e)), { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command }] }];
+  hooks.PreToolUse = next;
+  return JSON.stringify(pre) !== JSON.stringify(next);
+}
 function installClaudeGuard(): void {
   const file = path.join(REPO_ROOT, '.claude', 'settings.json');
   let settings: Record<string, unknown> = {};
   try { settings = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch (e) {
     if (fs.existsSync(file)) { log(`!! ${file} is not valid JSON; write guard NOT installed: ${e instanceof Error ? e.message : String(e)}`); return; }
   }
-  type HookEntry = { matcher?: string; hooks?: Array<{ type: string; command: string }> };
-  const hooks = (settings.hooks ??= {}) as Record<string, HookEntry[]>;
-  const pre = (hooks.PreToolUse ??= []);
-  const command = `node "${path.join(GW_HOME, 'hooks', 'guard.mjs')}"`;
-  const isGuard = (e: HookEntry) => e.hooks?.some((h) => h.command.includes('guard.mjs'));
-  const kept = pre.filter((e) => !isGuard(e));
-  const next = [...kept, { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command }] }];
-  const before = JSON.stringify(pre);
-  hooks.PreToolUse = next;
-  if (before === JSON.stringify(next)) { log(`ok  write guard already installed in ${file}`); return; }
+  if (!addGuard(settings)) { log(`ok  write guard already installed in ${file}`); return; }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
   log(`installed write guard (canonical checkouts read-only) -> ${file}`);
@@ -2438,7 +2493,9 @@ const HELP = `gw — Grove Workspace
                                               defaults to quick via gateQuickDefault.
                                               A repo with "stamps" skips its gate when
                                               a passing stamp matches the exact tree
-                                              to land, see gw run --stamp)
+                                              to land, see gw run --stamp. If origin/<base>
+                                              moves after the gate, it is merged in and
+                                              gated again: 3 rounds at most)
   gw done --show                              preview per-repo diff to be landed (read-only)
   gw abort [WT-id] [--yes]                    discard a session's work (shows what's
                                               unlanded first; refuses unlanded work
@@ -2448,7 +2505,8 @@ const HELP = `gw — Grove Workspace
                                               (outside a workspace: the turns only)
   gw submit [--note text]                     (the agent in a session) commit, gate, run
                                               the task's checks, record it as finished;
-                                              never lands
+                                              never lands. With nothing changed, --note
+                                              is the result
   gw ask "<question>" | gw fail "<reason>"    (the agent) stop with a question, or because
                                               it cannot finish
   gw answer <WT-id> "<text>" [--no-deliver]   (the lead) answer; sent to the agent's pane

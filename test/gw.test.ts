@@ -16,7 +16,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { makeFixture, cloneWorkspace, gw, git, sh, startSession, cleanupFixtures, writeConfig, GW_TS } from './fixture.js';
+import { makeFixture, type Fixture, cloneWorkspace, gw, git, sh, startSession, cleanupFixtures, writeConfig, GW_TS } from './fixture.js';
 import { parseId, slugify, machineTag, toolchainArgv, findOnPath } from '../src/lib/worktrees.js';
 import { conflicts, covers } from '../src/lib/turns.js';
 
@@ -226,6 +226,50 @@ test('done is recoverable: push race (simulated reject) is retried and lands', a
   assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'feat: raced');
 });
 
+// A gate that lands someone else's commit on origin while it runs (`times` times), as a
+// land from another session or machine would.
+function racingGate(fx: Fixture, times: number): string[] {
+  const other = path.join(fx.root, 'other-a');
+  sh('git', ['clone', '-q', fx.origin('a'), other]);
+  git(other, ['config', 'user.email', 'o@example.com']); git(other, ['config', 'user.name', 'other']);
+  const count = path.join(fx.root, 'gate-runs');
+  return ['bash', '-c', `n=$(( $(cat ${count} 2>/dev/null || echo 0) + 1 )); echo $n > ${count}; if [ $n -le ${times} ]; then cd ${other} && git pull -q --no-rebase origin main && echo $n > other-$n.txt && git add -A && git commit -q -m other-$n && git push -q origin HEAD:main; fi`];
+}
+
+test('done never pushes a tree its gate did not run on: origin moved during the gate, so it merges and gates again', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  writeConfig(fx.root, { a: { gate: racingGate(fx, 1) } });
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'mine.txt'), 'x\n');
+  const r = await gw(fx, ['done', id, '-m', 'feat: mine']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /origin moved after the gate.*round 2 of 3/);
+  assert.equal(fs.readFileSync(path.join(fx.root, 'gate-runs'), 'utf8').trim(), '2', 'gated again on the new origin');
+  assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'feat: mine');
+  const files = git(fx.origin('a'), ['ls-tree', '-r', '--name-only', 'main']).split('\n');
+  assert.ok(files.includes('other-1.txt') && files.includes('mine.txt'), files.join(' '));
+  const lands = fs.readFileSync(path.join(fx.root, '.gw', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.event === 'land');
+  assert.equal(lands.length, 1);
+  assert.ok(!fs.existsSync(fx.sessionDir(id)));
+});
+
+test('done stops after 3 rounds when origin moves during every gate, pushes nothing, keeps the session', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  writeConfig(fx.root, { a: { gate: racingGate(fx, 99) } });
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'mine.txt'), 'x\n');
+  const r = await gw(fx, ['done', id, '-m', 'feat: mine']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /moved after the gate in each of 3 rounds; nothing untested was pushed/);
+  assert.equal(fs.readFileSync(path.join(fx.root, 'gate-runs'), 'utf8').trim(), '3');
+  assert.doesNotMatch(git(fx.origin('a'), ['log', '--format=%s', 'main']), /feat: mine/);
+  assert.ok(fs.existsSync(fx.sessionDir(id)));
+  // --no-check asks for a land no gate vouches for: it lands on whatever origin is.
+  const n = await gw(fx, ['done', id, '--no-check', '-m', 'feat: mine']);
+  assert.equal(n.code, 0, n.stderr);
+  assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'feat: mine');
+});
+
 // ── gates ────────────────────────────────────────────────────────────────────
 
 test('one red gate lands NOTHING and keeps the session', async () => {
@@ -349,8 +393,12 @@ test('gateLock "repo": two gates of the SAME repo never overlap', async () => {
   const [r1, r2] = await Promise.all([gw(fx, ['done', id1, '-m', 'feat: one'], { env }), gw(fx, ['done', id2, '-m', 'feat: two'], { env })]);
   assert.equal(r1.code, 0, r1.stderr);
   assert.equal(r2.code, 0, r2.stderr);
-  assert.equal(fs.readFileSync(path.join(fx.root, 'runs'), 'utf8').trim().split('\n').length, 2, 'both gates ran');
+  // The second gate ran before the first land pushed, so that land gates once more on top of it.
+  const runs = fs.readFileSync(path.join(fx.root, 'runs'), 'utf8').trim().split('\n').length;
+  assert.ok(runs === 2 || runs === 3, `both gates ran (${runs})`);
   assert.ok(!fs.existsSync(path.join(fx.root, 'overlap')), 'the second gate must wait for the first');
+  const files = git(fx.origin('a'), ['ls-tree', '-r', '--name-only', 'main']).split('\n');
+  assert.ok(files.includes('one.txt') && files.includes('two.txt'));
 });
 
 test('gates are told the changed files with both paths of a moved file, and whether --quick was asked for', async () => {
@@ -1092,6 +1140,30 @@ test('setup installs the write guard into .claude/settings.json once, keeping ot
   assert.deepStrictEqual(s.permissions, { allow: ['Bash(ls)'] });
 });
 
+// Claude Code reads project settings from the folder it starts in, never its parents, so
+// the workspace's guard never ran for an agent started in .worktrees/<id>/.
+test('start puts the write guard in the session folder\'s own Claude settings, beside the MCP approvals, and resume keeps one', async () => {
+  const fx = makeFixture();
+  fs.writeFileSync(path.join(fx.root, '.mcp.json'), JSON.stringify({ mcpServers: { docs: {} } }));
+  const r = await gw(fx, ['start', '--prompt', 'x', '--name', 'guarded', '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  const id = JSON.parse(r.stdout).id;
+  const file = path.join(fx.sessionDir(id), '.claude', 'settings.local.json');
+  const own = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo mine' }] };
+  const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+  s.hooks.PreToolUse.unshift(own);
+  fs.writeFileSync(file, JSON.stringify(s));
+  assert.equal((await gw(fx, ['start', id, '--no-launch'])).code, 0);
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const guards = after.hooks.PreToolUse.filter((e: { hooks: Array<{ command: string }> }) => e.hooks.some((h) => h.command.includes('guard.mjs')));
+  assert.equal(guards.length, 1, 'one guard after a resume');
+  assert.equal(guards[0].matcher, 'Write|Edit|MultiEdit|NotebookEdit|Bash');
+  assert.ok(guards[0].hooks[0].command.includes(GUARD));
+  assert.deepStrictEqual(after.hooks.PreToolUse[0], own, 'a hook of the session\'s own is kept');
+  assert.deepStrictEqual(after.enabledMcpjsonServers, ['docs']);
+  for (const repo of fx.repoKeys) assert.equal(git(fx.wt(id, repo), ['status', '--porcelain']), '', 'the settings sit outside every repo');
+});
+
 // ── hooks ────────────────────────────────────────────────────────────────────
 
 test('hooks: start, land, fail and abort (and every other event) run every executable hook with the event as JSON', async () => {
@@ -1542,6 +1614,42 @@ test('submit gates and runs the checks without landing; land reuses that gate wh
   assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'feat: widget');
   const kinds = fs.readFileSync(path.join(fx.root, '.gw', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).event);
   assert.deepEqual(kinds.filter((k: string) => ['start', 'submit', 'land'].includes(k)), ['start', 'submit', 'submit', 'land']);
+});
+
+test('submit with nothing changed needs a note, which is then the result; the land closes the session', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const id = await scripted(fx, 'look-into-it');
+  let r = await gw(fx, ['submit'], { cwd: fx.wt(id, 'a') });
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /gw submit --note "<what you found>"/);
+  r = await gw(fx, ['submit', '--note', 'the cache is fine; the slowness is DNS'], { cwd: fx.wt(id, 'a') });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(await taskOf(fx, id).then((t) => [t.state, t.text]), ['submitted', 'the cache is fine; the slowness is DNS']);
+  assert.match((await gw(fx, ['log', '--session', id])).stdout, /submitted, no changes: the cache is fine/);
+  r = await gw(fx, ['land', id]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(!fs.existsSync(fx.sessionDir(id)));
+  assert.equal(git(fx.origin('a'), ['rev-list', '--count', 'main']), '1');
+});
+
+test('submit refuses when the agent commits while the gate runs: the gate did not test that', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const id = await scripted(fx, 'busy');
+  const wt = fx.wt(id, 'a');
+  writeConfig(fx.root, { a: { gate: ['bash', '-c', `cd ${wt} && echo late > late.txt && git add late.txt && git -c user.email=x@x -c user.name=x commit -q -m late`] } });
+  fs.writeFileSync(path.join(wt, 'mine.txt'), 'x\n');
+  const r = await gw(fx, ['submit'], { cwd: wt });
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /\[a\] new commits were made while the gate ran.*Nothing was submitted/);
+  assert.equal((await taskOf(fx, id)).state, 'working');
+});
+
+test('a question that starts with a session id is all question: only a bare first word names the session', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const id = await scripted(fx, 'asker');
+  const r = await gw(fx, ['ask', `${parseId(id)} is broken too?`], { cwd: fx.wt(id, 'a') });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal((await taskOf(fx, id)).text, `${parseId(id)} is broken too?`);
 });
 
 test('land gates again when origin/<base> moved after the submit', async () => {

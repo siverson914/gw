@@ -69,6 +69,8 @@ These exist because each was violated once:
 - **`abort --in-agent` refuses to discard unlanded work without `--yes`.** Agents must ask the user first.
 - **Canonical checkouts only ever move with `--ff-only`,** and gw warns loudly when one is left behind origin.
 - **A turn is held exactly while its work runs.** Never a timer or a heartbeat: liveness is the gw pid or the job's process group, each checked against its start time. A nested request that its turn doesn't cover is refused, never queued behind its own parent.
+- **Only a tree the gate ran on is pushed** (`--no-check`, `--no-sync` aside). When `origin/<base>` moved after the gate, gw merges and gates again; it never rebases past its gate.
+- **The write guard is in every session folder's own `.claude/settings.local.json`.** Claude Code reads project settings only from the folder it starts in, never a parent, so the workspace's copy never reaches a session agent.
 - **Every event goes to the log and to the hooks, and neither can fail a command.** A new kind of event is added to `EVENT_KINDS`, the README's event table and `describeEvent`.
 - **A stamp counts only for the exact tree being landed.** The ref name, the stamp commit's tree and its JSON tree must all match the tree after the merge with origin/<base>, the result must be pass, and the command one the repo lists in `stamps`. Never a branch name or a commit id.
 - **A squash commit carries exactly one trailer, `Gw-Session: <id>`,** and no other attribution.

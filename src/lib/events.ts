@@ -168,6 +168,7 @@ export function describeEvent(e: GwEvent): string {
     case 'abort':
       return 'aborted';
     case 'submit':
+      if (Array.isArray(d.repos) && !d.repos.length) return `submitted, no changes: ${s('note')}`;
       return `submitted: ${d.gate === 'stamped' ? 'stamped' : 'gate green'}${Array.isArray(d.checks) && d.checks.length ? `, ${d.checks.length} check(s) passed` : ''}${s('note') ? `: ${s('note')}` : ''}`;
     case 'ask':
       return `asked: ${s('question')}`;
