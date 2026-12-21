@@ -264,6 +264,8 @@ Take the tree **before** the check runs, and write the stamp only if the tree is
 2. Else, if the branch's own tree (before the merge) has such a stamp but the merge changed the tree: it runs `stampRecheck` if the repo has one, else the gate.
 3. Else: the gate, as always.
 
+Files made at land time (a version number) belong in the repo's `landHook`, not in a commit on the branch: that commit would change the tree, and the stamp would no longer count.
+
 A failing stamp, one of another command, or one whose ref, commit tree and JSON tree don't all agree never counts. A branch name never enters into it. A land whose every repo is stamped, with no session gate or task check to run, takes no turn on the machine, so it doesn't wait behind an `--alone` job.
 
 ## The event log: `gw log`
@@ -338,6 +340,7 @@ It keeps one worktree set per session under `<root>/.worktrees/<WT-id>/<repo>` â
       "gateQuickDefault": true,                    // run gateQuick by default (no --quick); --full forces the full gate
       "stamps": ["npm run test:fast"],             // commands whose passing stamp on the landed tree replaces the gate
       "stampRecheck": ["npm", "run", "test:smoke"],// run instead of the gate when main's merge changed a stamped tree
+      "landHook": ["./scripts/bump-version"],      // writes files (a version) into the land commit, after the gate
       "nmScope": "@myproject"                      // npm workspace scope needing a per-worktree node_modules farm
     }
   ]
@@ -356,6 +359,7 @@ automatically. Each session saves its selection in
 - **`gateQuickDefault`**: set `true` to run `gateQuick` on *every* land without `--quick` (pass `--full` to force the complete gate anyway). Only safe where something downstream re-runs the full suite â€” e.g. a deploy that gates on tests. A repo that ships straight from a land with no later full run should leave this off so its full `gate` stays the pre-ship line.
 - **`postLand`**: a shell command (`bash -lc`, from the workspace root) run after every land that pushed, with `GW_SESSION` and `GW_LANDED` (the repos) set: a release, a deploy. The land stands either way; a failure prints `landed <id>, but postLand failed` and exits non-zero. `gw.config.json` is per machine, so set it only on the machine that should release.
 - **`stamps`** / **`stampRecheck`**: see [Stamps](#stamps-a-check-that-already-passed). Without `stamps`, a repo always runs its gate.
+- **`landHook`**: a command gw runs while it lands the repo, in its own throwaway checkout: after it squash-merges the branch onto `origin/<base>` and before it commits. Whatever files the hook writes or changes go into the same land commit. Use it for files made at land time, such as a version number, instead of committing them onto the branch first: a commit on the branch changes its tree, so a stamp of the branch would no longer count and the full gate would run. It runs after the gate, never in `gw submit` or `--pr`, with `GW_SESSION`, `GW_BASE` (`origin/<base>`) and `GW_BRANCH` set, and has 5 minutes. The checkout has no linked `node_modules` or `.env`, so keep it to git and shell. It fails the land, with nothing pushed, if it exits non-zero. If `<base>` moves before the push, gw builds the land again on the new `<base>` and runs the hook again (no rebase), so a version it works out is never stale.
 - **`nmScope`**: set only for npm/yarn **workspace** monorepos where `node_modules/<scope>/*` symlinks back into the repo; gw rebuilds those links per-worktree so a worktree's edits to a local package are seen by its own tests. That farm is a snapshot, so gw re-syncs it with the canonical install (`gw relink`) on `gw done` before the gate, on re-entering a session, and from `gw status` whenever the canonical `node_modules/.package-lock.json` changed. Never run `npm install` inside a worktree (the write guard blocks it for Claude): install in the canonical checkout, then `gw relink --all`.
 
 ## Testing

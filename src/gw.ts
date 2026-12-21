@@ -1451,19 +1451,42 @@ async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason
     const add = await git(mainDir, ['worktree', 'add', '--detach', tmp, `origin/${base}`]);
     if (add.code !== 0) return { ok: false, reason: `could not stage land worktree: ${add.stderr.trim().split('\n').pop()}` };
 
-    const sq = await git(tmp, ['merge', '--squash', p.branch]);
-    if (sq.code !== 0) return { ok: false, reason: `squash conflict — rebase the worktree: cd ${p.wt}; git fetch origin ${base}; git rebase origin/${base}` };
-
-    // Empty squash = branch already on <base> / no net change. Nothing to land — success.
-    if (!(await gitOut(tmp, ['status', '--porcelain']))) { log(`[${p.repo}] already up to date with origin/${base} — nothing to land.`); return { ok: true }; }
-
-    // The squash commit names its session in a trailer (and nothing else: no other
-    // attribution), so `git log` on <base> leads back to the session and its events.
-    if ((await git(tmp, ['commit', '-m', msg, '--trailer', `Gw-Session: ${p.name}`])).code !== 0) return { ok: false, reason: 'commit failed after squash (the tree had changes, which was not expected)' };
+    // Squash the branch onto origin/<base>, run the repo's landHook, commit. Built as one
+    // step so a push that loses the race rebuilds on the new origin/<base> (the hook's
+    // files, a version number say, are then worked out again rather than rebased).
+    const build = async (): Promise<{ ok: boolean; empty?: boolean; reason?: string }> => {
+      const sq = await git(tmp, ['merge', '--squash', p.branch]);
+      if (sq.code !== 0) return { ok: false, reason: `squash conflict — rebase the worktree: cd ${p.wt}; git fetch origin ${base}; git rebase origin/${base}` };
+      // Empty squash = branch already on <base> / no net change. Nothing to land — success.
+      if (!(await gitOut(tmp, ['status', '--porcelain']))) return { ok: true, empty: true };
+      const hook = REPOS[p.repo].landHook;
+      if (hook) {
+        log(`[${p.repo}] landHook: ${hook.join(' ')} ...`);
+        const argv = toolchainArgv(hook, tmp);
+        const h = await run(argv[0], argv.slice(1), { cwd: tmp, timeoutMs: 5 * 60_000, env: { GW_SESSION: p.name, GW_BASE: `origin/${base}`, GW_BRANCH: p.branch }, onStdout: (s) => process.stderr.write(s) });
+        if (h.timedOut || h.code !== 0) {
+          if (h.stderr.trim()) process.stderr.write(h.stderr.trim().split('\n').slice(-20).join('\n') + '\n');
+          return { ok: false, reason: `landHook ${h.timedOut ? 'TIMED OUT' : `failed (exit ${h.code})`}: ${hook.join(' ')}. Nothing was pushed.` };
+        }
+        if ((await git(tmp, ['add', '-A'])).code !== 0) return { ok: false, reason: 'git add after the landHook failed' };
+      }
+      // The squash commit names its session in a trailer (and nothing else: no other
+      // attribution), so `git log` on <base> leads back to the session and its events.
+      if ((await git(tmp, ['commit', '-m', msg, '--trailer', `Gw-Session: ${p.name}`])).code !== 0) return { ok: false, reason: 'commit failed after squash (the tree had changes, which was not expected)' };
+      return { ok: true };
+    };
+    const built = await build();
+    if (!built.ok) return { ok: false, reason: built.reason };
+    if (built.empty) { log(`[${p.repo}] already up to date with origin/${base} — nothing to land.`); return { ok: true }; }
     const commits = parseInt(await gitOut(mainDir, ['rev-list', '--count', '--no-merges', `origin/${base}..${p.branch}`]) || '0', 10);
+    const rebuild = REPOS[p.repo].landHook ? async (): Promise<string | null> => {
+      if ((await git(tmp, ['reset', '-q', '--hard', `origin/${base}`])).code !== 0) return `could not reset the land checkout to origin/${base}`;
+      const b = await build();
+      return !b.ok ? b.reason ?? 'rebuild failed' : b.empty ? `origin/${base} already has this change` : null;
+    } : undefined;
 
     return await withRepoLandLock(mainDir, async () => {
-      const pushed = await pushWithRetry(tmp, flags, base);
+      const pushed = await pushWithRetry(tmp, flags, base, rebuild);
       if (!pushed.ok) return { ok: false, reason: pushed.reason };
       await fastForwardCanonical(mainDir, base); // keep the shared checkout current; best-effort
       const sha = (await gitOut(tmp, ['rev-parse', 'HEAD'])) || null;
@@ -1498,7 +1521,9 @@ function pushErrTail(r: { stdout: string; stderr: string }): string {
   return '\n' + msg.split('\n').map((l) => `    ${l}`).join('\n');
 }
 
-async function pushWithRetry(tmp: string, flags: Flags, base: string): Promise<{ ok: boolean; reason?: string }> {
+/** `rebuild`, when given (a repo with a landHook), replaces the rebase on a retry: it
+ *  builds the land commit again on the new origin/<base> and returns a reason on failure. */
+async function pushWithRetry(tmp: string, flags: Flags, base: string, rebuild?: () => Promise<string | null>): Promise<{ ok: boolean; reason?: string }> {
   let last: RunResult | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     if (!(attempt === 0 && flags.simulatePushReject)) {
@@ -1513,6 +1538,11 @@ async function pushWithRetry(tmp: string, flags: Flags, base: string): Promise<{
     }
     if (attempt === 1) return { ok: false, reason: `push to origin/${base} rejected twice — origin/${base} kept advancing under us. Rerun gw done.${last ? pushErrTail(last) : ''}` };
     await git(tmp, ['fetch', 'origin', base]);
+    if (rebuild) {
+      const why = await rebuild();
+      if (why) return { ok: false, reason: `${base} moved under us and building the land again failed: ${why}` };
+      continue;
+    }
     if ((await git(tmp, ['rebase', `origin/${base}`])).code !== 0) { await git(tmp, ['rebase', '--abort']); return { ok: false, reason: `${base} moved under us and the rebase conflicted — rerun gw done.` }; }
   }
   return { ok: false, reason: `push failed.${last ? pushErrTail(last) : ''}` };

@@ -408,6 +408,55 @@ test('stamp gate: a passing stamp on the exact tree, read back from origin, land
   assert.strictEqual(git(fx.origin('a'), ['rev-parse', 'main^{tree}']), tree, 'what landed is exactly the stamped tree');
 });
 
+// ── landHook ─────────────────────────────────────────────────────────────────
+
+/** A hook that writes version.txt as origin/<base>'s commit count + 1, and logs each run. */
+const versionHook = ['bash', '-c', 'echo "$GW_SESSION $GW_BASE" >> "$GW_MARK_DIR/hook"; echo $(( $(git rev-list --count "$GW_BASE") + 1 )) > version.txt'];
+
+test('landHook: its files go into the land commit, and a stamp of the branch still stands in for the gate', async () => {
+  const mark = (name: string) => ['bash', '-c', `touch "$GW_MARK_DIR/${name}"`];
+  const fx = makeFixture({ repos: { a: { gate: mark('gate'), stamps: ['true'], landHook: versionHook } } });
+  const env = { GW_MARK_DIR: fx.root };
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n');
+  assert.equal((await gw(fx, ['run', '--stamp', '--', 'true'], { cwd: fx.wt(id, 'a') })).code, 0);
+  const d = await gw(fx, ['done', id, '-m', 'feat: x'], { env });
+  assert.equal(d.code, 0, d.stderr);
+  assert.ok(!fs.existsSync(path.join(fx.root, 'gate')), 'the stamp must stand in for the gate');
+  assert.match(d.stderr, /\[a\] landHook: bash/);
+  assert.equal(git(fx.origin('a'), ['rev-list', '--count', 'main']), '2', 'one land commit, with the hook files in it');
+  assert.equal(git(fx.origin('a'), ['show', 'main:version.txt']), '2');
+  assert.match(git(fx.origin('a'), ['ls-tree', '-r', '--name-only', 'main']), /feature\.txt/);
+  assert.equal(fs.readFileSync(path.join(fx.root, 'hook'), 'utf8'), `${id} origin/main\n`);
+});
+
+test('landHook failing pushes nothing and keeps the session', async () => {
+  const fx = makeFixture({ repos: { a: { landHook: ['bash', '-c', 'echo broke >&2; exit 4'] } } });
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n');
+  const d = await gw(fx, ['done', id, '-m', 'feat: x']);
+  assert.notEqual(d.code, 0);
+  assert.match(d.stderr, /landHook failed \(exit 4\)/);
+  assert.equal(git(fx.origin('a'), ['rev-list', '--count', 'main']), '1');
+  assert.ok(fs.existsSync(fx.sessionDir(id)));
+});
+
+test('landHook: a lost push race builds the land again on the new base and runs the hook again', async () => {
+  // The first run also lands another commit on origin/main, as a land from another
+  // machine would, so the first push loses the race for real.
+  const racer = 'if [ ! -e "$GW_MARK_DIR/raced" ]; then touch "$GW_MARK_DIR/raced"; c=$(git -c user.name=o -c user.email=o@x commit-tree "$GW_BASE^{tree}" -p "$GW_BASE" -m other); git push -q origin "$c:refs/heads/main"; fi; ';
+  const fx = makeFixture({ repos: { a: { landHook: ['bash', '-c', racer + versionHook[2]] } } });
+  const env = { GW_MARK_DIR: fx.root };
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'raced.txt'), 'x\n');
+  const d = await gw(fx, ['done', id, '-m', 'feat: raced'], { env });
+  assert.equal(d.code, 0, d.stderr);
+  assert.equal(fs.readFileSync(path.join(fx.root, 'hook'), 'utf8').trim().split('\n').length, 2);
+  assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'feat: raced');
+  assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main~1']), 'other');
+  assert.equal(git(fx.origin('a'), ['show', 'main:version.txt']), '3', 'the version is worked out on the new base');
+});
+
 test('stamp gate: a stamp written with plain git (the README recipe, no gw) counts the same', async () => {
   const { fx, env, marks, events } = stampFixture();
   const id = await startSession(fx);

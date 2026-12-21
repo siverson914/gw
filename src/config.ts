@@ -31,6 +31,10 @@ export interface RepoCfg {
                                // for the gate (README "Stamps"), e.g. ["./frag check fast"]; [] = never
   stampRecheck: string[] | null; // what runs instead of the gate when only the branch was stamped and
                                // merging origin/<base> changed the tree; null = the gate
+  landHook: string[] | null;   // runs in the land's own checkout after gw squash-merges the branch onto
+                               // origin/<base> and before it commits; files it writes go into the same
+                               // land commit (version files). After the gate, so a stamp of the branch
+                               // still counts. A failure stops the land. null = none
   nmScope?: string;            // npm workspace scope (e.g. "@acme") needing a per-worktree node_modules farm
 }
 
@@ -242,6 +246,7 @@ export function loadWorkspace(start = process.cwd()): Workspace {
       gateQuickDefault: r.gateQuickDefault ?? false,
       stamps: r.stamps ?? [],
       stampRecheck: r.stampRecheck ?? null,
+      landHook: r.landHook ?? null,
       nmScope: r.nmScope,
     };
   }
