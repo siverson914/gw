@@ -1667,6 +1667,28 @@ test('land gates again when origin/<base> moved after the submit', async () => {
   assert.equal(fs.readFileSync(count, 'utf8').split('\n').filter(Boolean).length, 2);
 });
 
+test('land gates again when origin/<base> moved, and was fetched here, while the submit gate ran', async () => {
+  // Another land on this machine fetches the new origin/main during the submit's gate,
+  // so origin/main after the gate is not what the gate tested. The land must not reuse it.
+  const fx = makeFixture({ repos: { a: {} } });
+  const count = path.join(fx.root, 'gate-runs');
+  const other = path.join(fx.root, 'other');
+  git(fx.root, ['clone', '-q', fx.origin('a'), other]);
+  const racer = `if [ ! -s ${count} ]; then cd ${other} && echo x > theirs.txt && git add -A && git -c user.email=x@x -c user.name=x commit -q -m theirs && git push -q origin HEAD:main && cd - >/dev/null && git fetch -q origin main; fi; echo run >> ${count}`;
+  writeConfig(fx.root, { a: { gate: ['bash', '-c', racer] } });
+  const id = await scripted(fx, 'raced-submit');
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'mine.txt'), 'x\n');
+  assert.equal((await gw(fx, ['submit', id])).code, 0);
+  const r = await gw(fx, ['land', id, '-m', 'feat: mine']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /reusing the gate/);
+  assert.match(r.stderr, /merged \+ pushed: a/);
+  assert.equal(fs.readFileSync(count, 'utf8').split('\n').filter(Boolean).length, 2);
+  const files = git(fx.origin('a'), ['ls-tree', '-r', '--name-only', 'main']);
+  assert.match(files, /theirs\.txt/);
+  assert.match(files, /mine\.txt/);
+});
+
 test('ask, fail, answer and review move a task through its states; each needs its text', async () => {
   const fx = makeFixture({ repos: { a: {} } });
   const id = await scripted(fx, 'states');

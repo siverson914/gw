@@ -826,7 +826,8 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
   };
   const logTimings = () => log(`timings: ${timings.join(', ')} (total ${fmtMs(Date.now() - startedAt)})`);
 
-  const reuse = mode === 'land' && !flags.noCheck ? await currentSubmit(session, pending) : null;
+  // A retry round is there because origin moved: it always merges and gates again.
+  const reuse = mode === 'land' && !flags.noCheck && round === 1 ? await currentSubmit(session, pending) : null;
   if (reuse) log(`reusing the gate gw submit ran at ${clock(reuse.submitAt!)}: nothing has changed since`);
   // The tree each repo's branch head holds before origin/<base> is merged in: a stamp
   // made on the branch is for this tree (see the stamp gate below).
@@ -987,7 +988,10 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
 
   if (mode === 'submit' && !flags.dryRun) {
     const bases: Record<string, string> = {};
-    for (const p of pending) bases[p.repo] = await gitOut(p.wt, ['rev-parse', `origin/${REPOS[p.repo].base}`]);
+    // The base the gate ran on: the newest origin/<base> the worktree holds. Not
+    // origin/<base> now, which another land on this machine may have fetched further
+    // while the gate ran (a land would then reuse a gate that never saw it).
+    for (const p of pending) bases[p.repo] = await gitOut(p.wt, ['merge-base', 'HEAD', `origin/${REPOS[p.repo].base}`]);
     const acc = readAcceptance(session);
     record('submit', session, {
       heads: gatedHeads, bases, repos: pending.map((p) => p.repo), checks: checkResults,
@@ -1152,6 +1156,8 @@ async function currentSubmit(session: string, pending: Pending[]): Promise<Task 
     if (!t.heads[p.repo] || t.heads[p.repo] !== await gitOut(p.wt, ['rev-parse', 'HEAD'])) return null;
     if ((await git(p.wt, ['fetch', 'origin', base])).code !== 0) return null; // can't tell whether it moved
     if (t.bases[p.repo] !== await gitOut(p.wt, ['rev-parse', `origin/${base}`])) return null;
+    // And the gated head holds it: else the land's squash is a tree the gate never saw.
+    if ((await git(p.wt, ['merge-base', '--is-ancestor', `origin/${base}`, 'HEAD'])).code !== 0) return null;
   }
   return t;
 }
