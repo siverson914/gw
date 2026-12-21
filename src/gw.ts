@@ -55,6 +55,7 @@ import {
 } from './lib/worktrees.js';
 import { promptBox } from './lib/prompt-box.js';
 import { acquire, release, recordJob, listTurns, turnLine, whereIs, type Held, type TurnMode, type TurnRequest, type TurnView } from './lib/turns.js';
+import { conventional, sessionSummary } from './lib/message.js';
 import { makeEvent, appendEvent, eventsFile, readEvents, parseSince, sessionMatches, logLine, clock, type EventKind, type GwEvent } from './lib/events.js';
 import { readStamp, stampAccepted, workTree, writeStamp, type Stamp } from './lib/stamps.js';
 import { foldTask, STAGE, NEXT, STATE_EVENTS, type Task, type TaskState } from './lib/tasks.js';
@@ -263,7 +264,9 @@ function wrapPrompt(id: string, prompt: string, accept: string[] = [], checks: s
     "(if it says investigate, investigate; don't assume a fix is wanted unless it asks for one).",
     '',
     'End every stop with exactly one of these, run in your shell:',
-    '  gw submit             finished: it commits, runs the gate and the checks below; if it fails, fix and run it again',
+    '  gw submit --note "<what changed, one line>"',
+    '                        finished: it commits, runs the gate and the checks below; if it fails, fix and run it',
+    '                        again. The note becomes the commit message when your work lands',
     '  gw ask "<question>"   you need a decision before you can go on',
     '  gw fail "<reason>"    you cannot finish',
     'Then stop and wait. Do not land, merge or push: the lead does that.',
@@ -1340,35 +1343,6 @@ async function sessionSize(session: string): Promise<RepoSize[]> {
   return out;
 }
 
-// Build the squash message when no -m was passed — i.e. a manual `gw done`, NOT the
-// /done skill (which composes a real, descriptive message). Prefer the branch's own
-// non-`wip:` commit subjects (subject = first, body = the rest as bullets); if the
-// branch is all wip commits, summarize the diff so the message is still scannable
-// rather than a bare session id.
-async function fallbackMessage(wt: string, base: string, name: string): Promise<string> {
-  const subjects = (await gitOut(wt, ['log', `origin/${base}..HEAD`, '--format=%s', '--reverse']))
-    .split('\n').map((s) => s.trim()).filter(Boolean);
-  // Drop gw's own noise: `wip:` auto-commits AND the sync-merge commit gw creates
-  // when it pulls origin/<base> into the worktree before gating (`Merge
-  // remote-tracking branch 'origin/main' into gw/…`). Without the merge filter, a
-  // branch whose only real commit is a wip auto-commit would land under the
-  // meaningless merge subject instead of falling through to the file-list summary.
-  const NOISE = /^(wip:|Merge (remote-tracking )?branch )/;
-  const meaningful = [...new Set(subjects.filter((s) => !NOISE.test(s)))];
-  if (meaningful.length === 1) return meaningful[0];
-  if (meaningful.length > 1) return `${meaningful[0]}\n\n${meaningful.slice(1).map((s) => `- ${s}`).join('\n')}`;
-
-  // Three dots: the branch's OWN files. `git diff A..B` means `git diff A B` (tip to
-  // tip), which on a branch behind <base> would name files only <base> touched.
-  const files = (await gitOut(wt, ['diff', '--name-only', `origin/${base}...HEAD`])).split('\n').filter(Boolean);
-  if (!files.length) return name;
-  const dirs = [...new Set(files.map((f) => f.split('/')[0]))];
-  const where = dirs.length === 1 ? dirs[0] : `${dirs.length} areas`;
-  const subject = `update ${files.length} file${files.length === 1 ? '' : 's'} in ${where} (${name})`;
-  const shown = files.slice(0, 20).map((f) => `- ${f}`).join('\n');
-  return `${subject}\n\n${shown}${files.length > 20 ? `\n- …and ${files.length - 20} more` : ''}`;
-}
-
 // Merge origin/<base> into each changed worktree BEFORE the gate runs, so the gate
 // validates the code exactly as it will land — not the stale branch on its own. gw
 // squash-merges at land time, so the merge commit created here is harmless (it's
@@ -1424,7 +1398,8 @@ interface LandFacts { repo: string; sha: string | null; commits: number; files: 
 async function landRepo(p: Pending, flags: Flags): Promise<{ ok: boolean; reason?: string; facts?: LandFacts }> {
   const mainDir = REPOS[p.repo].dir;
   const base = REPOS[p.repo].base;
-  const msg = flags.message || await fallbackMessage(p.wt, base, p.name);
+  // No -m: the session's own summary (lib/message.ts), never a list of files.
+  const msg = flags.message || conventional(sessionSummary(readEvents(REPO_ROOT), p.name, flags.summary));
 
   if (flags.pr) {
     const remote = `gw/${await ghHandle(mainDir)}/${p.name}`;
@@ -2354,7 +2329,7 @@ interface Flags {
   herdr: boolean; noHerdr: boolean; noDeliver: boolean;
   accept: string[]; acceptCmds: string[]; positionals: string[]; timeout: string; after: string; note: string;
   prompt: string | null; name: string; since: string; sessionFilter: string; version: boolean;
-  message: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
+  message: string; summary: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
   permissionMode: string; fetch: boolean; unknown: string[];
 }
 function parseFlags(argv: string[]): Flags {
@@ -2365,7 +2340,7 @@ function parseFlags(argv: string[]): Flags {
     herdr: false, noHerdr: false, noDeliver: false,
     accept: [], acceptCmds: [], positionals: [], timeout: '', after: '', note: '',
     prompt: null, name: '', since: '', sessionFilter: '', version: false,
-    message: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', fetch: false, unknown: [],
+    message: '', summary: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', fetch: false, unknown: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -2408,6 +2383,7 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--permission-mode') f.permissionMode = argv[++i] ?? '';
     else if (a === '--fetch') f.fetch = true;
     else if (a === '-m' || a === '--message') f.message = argv[++i] ?? '';
+    else if (a === '--summary') f.summary = argv[++i] ?? '';
     else if (a === '-h' || a === '--help') f.help = true;
     else if (!a.startsWith('-')) { f.positionals.push(a); if (!f.session) f.session = a; } // positional: session-id for start(resume)/done/abort, ids and text for the task verbs
     else if (a.startsWith('-')) f.unknown.push(a); // unrecognized flag — rejected, never silently ignored
@@ -2449,7 +2425,10 @@ const HELP = `gw — Grove Workspace
                                               inside Herdr; --no-herdr launches here)
   gw done [--pr] [--no-check] [--no-sync]     merge origin/<base> in, gate, then
           [--quick|--full] [-m msg]           squash-merge each changed repo
-                                              (the gate takes a shared turn on this
+          [--summary text]                    (without -m the message is the session's
+                                              own summary in conventional style: its
+                                              gw submit note, else --summary, else its
+                                              title; the gate takes a shared turn on this
                                               machine, holding the workspace's gate, or
                                               its repo's with "gateLock": "repo";
                                               --no-sync skips the pre-gate merge;

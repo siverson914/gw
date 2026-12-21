@@ -1493,7 +1493,7 @@ test('start seeds how a task ends and its acceptance criteria into the prompt, t
   assert.equal(r.code, 0, r.stderr);
   assert.equal(r.directive[0], 'CD_AND_LAUNCH');
   const prompt = Buffer.from(r.directive[2], 'base64').toString('utf8');
-  assert.match(prompt, /gw submit +finished/);
+  assert.match(prompt, /gw submit --note "<what changed, one line>"\n +finished/);
   assert.match(prompt, /gw ask "<question>"/);
   assert.match(prompt, /gw fail "<reason>"/);
   assert.match(prompt, /─── done when ───\n- the widget is blue\n- `test -f a\/widget\.txt` passes/);
@@ -1805,4 +1805,52 @@ test('postLand failing says the land stands and exits non-zero', async () => {
   assert.match(r.stderr, /merged \+ pushed: a/);
   assert.match(r.stderr, new RegExp(`landed ${id}, but postLand failed \\(exit 3\\)`));
   assert.match(r.stderr, /nope/);
+});
+
+// ── the squash message without -m: the session's own summary, conventional ──
+
+test('conventional: a plain summary gets a type, a typed one is kept, a long one is cut with the whole line in the body', async () => {
+  const { conventional } = await import('../src/lib/message.js');
+  assert.equal(conventional('Fixed the login redirect.'), 'fix: fixed the login redirect');
+  assert.equal(conventional('Add fleet stats to the page'), 'feat: add fleet stats to the page');
+  assert.equal(conventional('Remove the old timeline'), 'refactor: remove the old timeline');
+  assert.equal(conventional('fix(api): keep the cursor'), 'fix(api): keep the cursor');
+  assert.equal(conventional('API keys rotate nightly'), 'feat: API keys rotate nightly');
+  assert.equal(conventional('Add the widget\n\nIt is blue.'), 'feat: add the widget\n\nIt is blue.');
+  const long = `Add ${'very '.repeat(30)}long summary`;
+  const [subject, , whole] = conventional(long).split('\n');
+  assert.ok(subject.length <= 100 && subject.startsWith('feat: add very'));
+  assert.equal(whole, long);
+});
+
+test('done without -m lands under the submit note, conventional, with only the Gw-Session trailer', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const id = await scripted(fx, 'widget');
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'widget.txt'), 'x\n');
+  let r = await gw(fx, ['submit', '--note', 'Add the blue widget\n\nIt sits on the home page.'], { cwd: fx.wt(id, 'a') });
+  assert.equal(r.code, 0, r.stderr);
+  r = await gw(fx, ['done', id, '--in-agent']);
+  assert.equal(r.code, 0, r.stderr);
+  const msg = git(fx.origin('a'), ['log', '-1', '--format=%B', 'main']).trim();
+  assert.equal(msg, `feat: add the blue widget\n\nIt sits on the home page.\n\nGw-Session: ${id}`);
+});
+
+test('land --fetch without a note here takes --summary, else the title; never a list of files', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const lander = cloneWorkspace(fx);
+  const id = await scripted(fx, 'repair');
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'r.txt'), 'x\n');
+  let r = await gw(fx, ['submit'], { cwd: fx.wt(id, 'a') });
+  assert.equal(r.code, 0, r.stderr);
+  r = await gw(lander, ['land', id, '--fetch', '--summary', 'Repair the broken export']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'fix: repair the broken export');
+
+  const id2 = await scripted(fx, 'second');
+  fs.writeFileSync(path.join(fx.wt(id2, 'a'), 's.txt'), 'x\n');
+  r = await gw(fx, ['done', id2, '--in-agent']);
+  assert.equal(r.code, 0, r.stderr);
+  const subject = git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']);
+  assert.match(subject, /^feat: /);
+  assert.doesNotMatch(subject, /update \d+ file/);
 });
