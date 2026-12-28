@@ -17,7 +17,7 @@
  * lives, or, once the job started, while the job's process group lives (so a job
  * outlives a SIGKILLed gw and still holds its turn). Each pid is stored with its
  * start time, so a reused pid never holds the queue. A dead turn is removed by the
- * next process that looks: no timers, no heartbeats, no stale-after-N-minutes.
+ * next process that takes one: no timers, no heartbeats, no stale-after-N-minutes.
  *
  * Every read-modify-write of the dir happens under one short mutex (`.mutex`), so
  * two turns can't both decide they may start.
@@ -34,7 +34,13 @@ import { spawnSync } from 'node:child_process';
 export type TurnMode = 'alone' | 'shared';
 export interface TurnRequest { mode: TurnMode; uses: string[]; why: string; cmd: string }
 
+/** The version of the turn files. Others read them too (the Udubu agent, which must not
+ *  start a gw every few seconds): raise it when a field changes its meaning or goes, and
+ *  they ask `gw status --json` instead until they know the new one. */
+export const TURN_VERSION = 1;
+
 export interface Turn {
+  v?: number;            // TURN_VERSION (absent in files from before 0.7.0: 1)
   id: string;            // the queue number, as a string ("17")
   seq: number;
   mode: TurnMode;
@@ -131,8 +137,8 @@ function writeTurn(dir: string, t: Turn): void {
 function readTurn(dir: string, id: string): Turn | null {
   try { return JSON.parse(fs.readFileSync(turnFile(dir, id), 'utf8')) as Turn; } catch { return null; }
 }
-/** Every live turn, oldest first. Dead ones are removed on the way. Call under the mutex. */
-function liveTurns(dir: string): Turn[] {
+/** Every live turn, oldest first. `sweep` removes dead ones on the way: only under the mutex. */
+function liveTurns(dir: string, sweep = true): Turn[] {
   let names: string[];
   try { names = fs.readdirSync(dir); } catch { return []; }
   const out: Turn[] = [];
@@ -141,7 +147,7 @@ function liveTurns(dir: string): Turn[] {
     const t = readTurn(dir, n.slice(0, -5));
     if (!t) continue;
     if (turnAlive(t)) out.push(t);
-    else { try { fs.rmSync(turnFile(dir, t.id), { force: true }); } catch { /* raced */ } }
+    else if (sweep) { try { fs.rmSync(turnFile(dir, t.id), { force: true }); } catch { /* raced */ } }
   }
   return out.sort((a, b) => a.seq - b.seq);
 }
@@ -214,7 +220,7 @@ export async function acquire(req: TurnRequest, onWait?: (blocking: string[]) =>
     n += 1;
     fs.writeFileSync(seqFile, `${n}\n`);
     const t: Turn = {
-      id: String(n), seq: n, mode: req.mode, uses: [...new Set(req.uses)].sort(), why: req.why, cmd: req.cmd,
+      v: TURN_VERSION, id: String(n), seq: n, mode: req.mode, uses: [...new Set(req.uses)].sort(), why: req.why, cmd: req.cmd,
       cwd, workspace: where.workspace, session: where.session,
       herdrPane: process.env.HERDR_PANE_ID || null, tmuxPane: process.env.TMUX_PANE || null,
       claudeSession: process.env.CLAUDE_CODE_SESSION_ID || null,
@@ -265,15 +271,17 @@ export async function withTurn<T>(req: TurnRequest, fn: (held: Held) => Promise<
 // ── reading the queue ────────────────────────────────────────────────────────
 
 /** This machine's queue: running turns, then waiting ones in order, each waiting one
- *  with the turns it waits for. Read-only apart from removing dead turns. */
+ *  with the turns it waits for. Changes nothing in the folder, not even the lock: each
+ *  file is written by rename, so it is whole, and whoever watches the folder must not
+ *  take a look at the queue for a change in it (the Udubu agent once ran gw status, saw
+ *  its lock come and go, and ran it again, for ever). Dead turns are left out here and
+ *  removed by the next process that takes a turn. */
 export async function listTurns(): Promise<TurnView[]> {
   const dir = turnsDir();
   if (!fs.existsSync(dir)) return [];
-  return withMutex(dir, () => {
-    const all = liveTurns(dir);
-    const view = (t: Turn): TurnView => ({ ...t, state: t.startedAt ? 'running' : 'waiting', waitingFor: t.startedAt ? [] : blockers(t, all).map((o) => o.id) });
-    return [...all.filter((t) => t.startedAt), ...all.filter((t) => !t.startedAt)].map(view);
-  });
+  const all = liveTurns(dir, false);
+  const view = (t: Turn): TurnView => ({ ...t, state: t.startedAt ? 'running' : 'waiting', waitingFor: t.startedAt ? [] : blockers(t, all).map((o) => o.id) });
+  return [...all.filter((t) => t.startedAt), ...all.filter((t) => !t.startedAt)].map(view);
 }
 
 export function turnLine(t: TurnView, now = Date.now()): string {

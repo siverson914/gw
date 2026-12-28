@@ -197,6 +197,16 @@ function fireHook(e: GwEvent, root: string): void {
   }
 }
 
+// A command as the queue and the history show it. The cut falls between words: half a
+// token would pass a check for secrets that the whole one does not.
+function shortCmd(s: string): string {
+  return s.length <= 300 ? s : `${s.slice(0, 296).replace(/\S*$/, '').trimEnd()} ...`;
+}
+// Linux refuses to start a program with one variable over 128 KB. A change that big is
+// everything: '.', which test runners and linters take as the whole repo, never an empty
+// list, which would read as nothing changed.
+function changedFilesEnv(files: string): string { return Buffer.byteLength(files) > 100_000 ? '.' : files; }
+
 // A turn on this machine with its events: `waited` the first time it has to wait,
 // `held` once it starts, `released` when it is given up. A nested turn (its parent
 // already covers it) is no new turn and records nothing. `root` is the workspace the
@@ -920,7 +930,7 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
         // GW_GATE_QUICK=1 tells every gate of this `done` that --quick was asked for, so a
         // repo WITHOUT a gateQuick (its full gate runs) can tell that ANOTHER repo's gate
         // in the same session is the light one, and not count on tests that one skipped.
-        const gateEnv = { GW_BASE: `origin/${base}`, GW_CHANGED_FILES: changedFiles.join('\n'), GW_GATE_QUICK: flags.quick && !flags.full ? '1' : '' };
+        const gateEnv = { GW_BASE: `origin/${base}`, GW_CHANGED_FILES: changedFilesEnv(changedFiles.join('\n')), GW_GATE_QUICK: flags.quick && !flags.full ? '1' : '' };
         const label = recheckCmd ? 'stamp recheck' : scoped ? 'quick gate' : 'gate';
         log(`[${p.repo}] ${label}: ${gate.join(' ')} ...`);
         const argv = toolchainArgv(gate, p.wt);
@@ -1035,7 +1045,9 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
   if (landed.length) log(flags.pr ? `PR opened: ${landed.join(', ')}` : `merged + pushed: ${landed.join(', ')}`);
   if (!failed.length) {
     landing = null;
-    record('land', session, { repos: landed, landed: facts, pr: !!flags.pr, gate: gateWas, ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt });
+    // With --no-check every landed repo's quickCheck may still have passed: "quick".
+    const quick = flags.noCheck && facts.length > 0 && facts.every((f) => f.quick_check === 'passed');
+    record('land', session, { repos: landed, landed: facts, pr: !!flags.pr, gate: quick ? 'quick' : gateWas, ...(flags.skipQuickCheck ? { quick_check_skipped: flags.skipQuickCheck } : {}), ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt });
   }
   if (failed.length) die(`did NOT land:\n  ${failed.join('\n  ')}\n(any repos listed above as landed are already done; ${session} kept for the rest.)`);
   if (!flags.pr) await dropPushedBranch(session);
@@ -1440,9 +1452,30 @@ async function syncUnchanged(session: string, branch: string, pending: Pending[]
 // the session is left intact and the reason is returned.
 // What a land did in one repo, for the `land` event: the commit it pushed, how many
 // of the session's own commits it squashed, and its size.
-interface LandFacts { repo: string; sha: string | null; commits: number; files: number; added: number; deleted: number }
+interface LandFacts { repo: string; sha: string | null; commits: number; files: number; added: number; deleted: number; quick_check?: string }
 // strict: push only the tree the gate ran on (the worktree's HEAD after the sync), and
 // return `moved` when origin/<base> no longer allows that.
+/** How long a repo's quickCheck may take: it stands between a finished land and its push. */
+const QUICK_CHECK_MS = parseInt(process.env.GW_QUICK_CHECK_MS ?? '', 10) || 60_000;
+
+/** Run the repo's quickCheck on the commit in the land checkout. Null when it passed, or
+ *  why the land stops, with the end of what the check said. */
+async function quickCheck(p: Pending, tmp: string, cmd: string[]): Promise<string | null> {
+  log(`[${p.repo}] quick check: ${cmd.join(' ')} ...`);
+  const base = `origin/${REPOS[p.repo].base}`;
+  const changed = await gitOut(tmp, ['diff', '--name-only', '--no-renames', 'HEAD~1', 'HEAD']);
+  const argv = toolchainArgv(cmd, tmp);
+  const t0 = Date.now();
+  let said = '';
+  const r = await run(argv[0], argv.slice(1), { cwd: tmp, timeoutMs: QUICK_CHECK_MS, env: { GW_SESSION: p.name, GW_BASE: base, GW_CHANGED_FILES: changedFilesEnv(changed) }, onStdout: (s) => { said += s; process.stderr.write(s); } });
+  const ok = !r.timedOut && r.code === 0;
+  record('gate', p.name, { repo: p.repo, gate: 'quick check', cmd: cmd.join(' '), ok, exit: r.code, timed_out: r.timedOut, duration_ms: Date.now() - t0 });
+  if (ok) { log(`[${p.repo}] quick check passed.`); return null; }
+  const tail = `${said || r.stdout}\n${r.stderr}`.trim().split('\n').slice(-20).map((l) => `    ${l}`).join('\n');
+  return `quick check ${r.timedOut ? `TIMED OUT after ${fmtMs(QUICK_CHECK_MS)}` : `failed (exit ${r.code})`} on the merged result: ${cmd.join(' ')}. Nothing was pushed.\n${tail}\n` +
+    `  If the check itself is broken: --skip-quick-check "why" lands without it and writes the reason into the commit.`;
+}
+
 async function landRepo(p: Pending, flags: Flags, strict: boolean): Promise<{ ok: boolean; moved?: boolean; reason?: string; facts?: LandFacts }> {
   const mainDir = REPOS[p.repo].dir;
   const base = REPOS[p.repo].base;
@@ -1499,19 +1532,27 @@ async function landRepo(p: Pending, flags: Flags, strict: boolean): Promise<{ ok
       }
       // The squash commit names its session in a trailer (and nothing else: no other
       // attribution), so `git log` on <base> leads back to the session and its events.
-      if ((await git(tmp, ['commit', '-m', msg, '--trailer', `Gw-Session: ${p.name}`])).code !== 0) return { ok: false, reason: 'commit failed after squash (the tree had changes, which was not expected)' };
+      const check = REPOS[p.repo].quickCheck;
+      const skipped = check && flags.skipQuickCheck ? ['--trailer', `Quick-Check-Skipped: ${flags.skipQuickCheck}`] : [];
+      if ((await git(tmp, ['commit', '-m', msg, '--trailer', `Gw-Session: ${p.name}`, ...skipped])).code !== 0) return { ok: false, reason: 'commit failed after squash (the tree had changes, which was not expected)' };
+      if (check && !skipped.length) {
+        const why = await quickCheck(p, tmp, check);
+        if (why) return { ok: false, reason: why };
+      }
       return { ok: true };
     };
     const built = await build();
     if (!built.ok) return { ok: false, moved: built.moved, reason: built.reason };
     if (built.empty) { log(`[${p.repo}] already up to date with origin/${base} — nothing to land.`); return { ok: true }; }
     const commits = parseInt(await gitOut(mainDir, ['rev-list', '--count', '--no-merges', `origin/${base}..${p.branch}`]) || '0', 10);
-    const rebuild = REPOS[p.repo].landHook ? async (): Promise<string | null> => {
+    const rebuild = REPOS[p.repo].landHook || REPOS[p.repo].quickCheck ? async (): Promise<string | null> => {
       if ((await git(tmp, ['reset', '-q', '--hard', `origin/${base}`])).code !== 0) return `could not reset the land checkout to origin/${base}`;
+      // What the landHook or quickCheck left untracked would go into the next commit.
+      if ((await git(tmp, ['clean', '-ffdq'])).code !== 0) return 'could not clean the land checkout';
       const b = await build();
       return b.moved ? MOVED : !b.ok ? b.reason ?? 'rebuild failed' : b.empty ? `origin/${base} already has this change` : null;
     } : undefined;
-    // After a rebase (no landHook, so HEAD's tree is the squash): still what the gate ran on?
+    // After a rebase (no landHook and no quickCheck, so HEAD's tree is the squash): still what the gate ran on?
     const isGated = async (): Promise<boolean> => !strict || (await gitOut(tmp, ['rev-parse', 'HEAD^{tree}'])) === gated;
 
     return await withRepoLandLock(mainDir, async () => {
@@ -1521,7 +1562,8 @@ async function landRepo(p: Pending, flags: Flags, strict: boolean): Promise<{ ok
       const sha = (await gitOut(tmp, ['rev-parse', 'HEAD'])) || null;
       const st = (await gitOut(tmp, ['diff', '--shortstat', 'HEAD~1', 'HEAD']));
       const num = (re: RegExp): number => parseInt(re.exec(st)?.[1] ?? '0', 10);
-      return { ok: true, facts: { repo: p.repo, sha, commits, files: num(/(\d+) files? changed/), added: num(/(\d+) insertions?/), deleted: num(/(\d+) deletions?/) } };
+      return { ok: true, facts: { repo: p.repo, sha, commits, files: num(/(\d+) files? changed/), added: num(/(\d+) insertions?/), deleted: num(/(\d+) deletions?/),
+        ...(REPOS[p.repo].quickCheck ? { quick_check: flags.skipQuickCheck ? 'skipped' : 'passed' } : {}) } };
     });
   } catch (e) {
     return { ok: false, reason: e instanceof Error ? e.message : String(e) };
@@ -1551,7 +1593,7 @@ function pushErrTail(r: { stdout: string; stderr: string }): string {
 }
 
 // `still`: whether the rebased result may be pushed (it is the tree the gate ran on).
-// `rebuild`, when given (a repo with a landHook), replaces the rebase on a retry: it builds
+// `rebuild`, when given (a repo with a landHook or a quickCheck), replaces the rebase on a retry: it builds
 // the land commit again on the new origin/<base> and returns a reason on failure, or MOVED
 // when the new squash is not what the gate ran on.
 const MOVED = '\0moved';
@@ -2011,7 +2053,7 @@ async function cmdRun(argv: string[]): Promise<void> {
   const where = whereIs(process.cwd());
   // --stamp: the tree the command is about to check, as it is on disk (README "Stamps").
   const stampAt = stamp ? await stampTarget(where.workspace) : null;
-  const { held, done } = await acquireLogged({ mode: want, uses, why: why.slice(0, 200), cmd: cmd.join(' ').slice(0, 300) }, where.workspace, where.session, (blocking) =>
+  const { held, done } = await acquireLogged({ mode: want, uses, why: why.slice(0, 200), cmd: shortCmd(cmd.join(' ')) }, where.workspace, where.session, (blocking) =>
     log(`waiting for a turn on this machine (${[want, ...uses].join(', ')}), behind:\n    ${blocking.join('\n    ')}`));
   if (held.waitedMs >= 1000) log(`turn #${held.turn.id} started after ${fmtMs(held.waitedMs)}`);
   const ownGroup = !process.stdin.isTTY;
@@ -2390,7 +2432,7 @@ interface Flags {
   herdr: boolean; noHerdr: boolean; noDeliver: boolean;
   accept: string[]; acceptCmds: string[]; positionals: string[]; timeout: string; after: string; note: string;
   prompt: string | null; name: string; since: string; sessionFilter: string; version: boolean;
-  message: string; summary: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
+  message: string; summary: string; skipQuickCheck: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
   permissionMode: string; fetch: boolean; unknown: string[];
 }
 function parseFlags(argv: string[]): Flags {
@@ -2401,7 +2443,7 @@ function parseFlags(argv: string[]): Flags {
     herdr: false, noHerdr: false, noDeliver: false,
     accept: [], acceptCmds: [], positionals: [], timeout: '', after: '', note: '',
     prompt: null, name: '', since: '', sessionFilter: '', version: false,
-    message: '', summary: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', fetch: false, unknown: [],
+    message: '', summary: '', skipQuickCheck: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', fetch: false, unknown: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -2445,6 +2487,10 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--fetch') f.fetch = true;
     else if (a === '-m' || a === '--message') f.message = argv[++i] ?? '';
     else if (a === '--summary') f.summary = argv[++i] ?? '';
+    else if (a === '--skip-quick-check') {
+      f.skipQuickCheck = (argv[++i] ?? '').replace(/\s+/g, ' ').trim();
+      if (!f.skipQuickCheck || f.skipQuickCheck.startsWith('-')) die('--skip-quick-check needs its reason in words: it is written into the commit.');
+    }
     else if (a === '-h' || a === '--help') f.help = true;
     else if (!a.startsWith('-')) { f.positionals.push(a); if (!f.session) f.session = a; } // positional: session-id for start(resume)/done/abort, ids and text for the task verbs
     else if (a.startsWith('-')) f.unknown.push(a); // unrecognized flag — rejected, never silently ignored
@@ -2497,6 +2543,10 @@ const HELP = `gw — Grove Workspace
                                               diff-scoped gateQuick; --full forces
                                               the full gate even where a repo
                                               defaults to quick via gateQuickDefault.
+                                              A repo's "quickCheck" runs on the merged
+                                              result of every land, --no-check too;
+                                              --skip-quick-check "why" passes a broken
+                                              one and writes why into the commit.
                                               A repo with "stamps" skips its gate when
                                               a passing stamp matches the exact tree
                                               to land, see gw run --stamp. If origin/<base>

@@ -35,6 +35,9 @@ export interface RepoCfg {
                                // origin/<base> and before it commits; files it writes go into the same
                                // land commit (version files). After the gate, so a stamp of the branch
                                // still counts. A failure stops the land. null = none
+  quickCheck: string[] | null; // a check of seconds, run on the exact commit about to be pushed (after
+                               // the merge and the landHook), on every land, --no-check too. 60 s at
+                               // most; a failure stops the land. null = none
   nmScope?: string;            // npm workspace scope (e.g. "@acme") needing a per-worktree node_modules farm
 }
 
@@ -247,6 +250,7 @@ export function loadWorkspace(start = process.cwd()): Workspace {
       stamps: r.stamps ?? [],
       stampRecheck: r.stampRecheck ?? null,
       landHook: r.landHook ?? null,
+      quickCheck: r.quickCheck?.length ? r.quickCheck : null,
       nmScope: r.nmScope,
     };
   }

@@ -38,7 +38,12 @@ export function run(cmd: string, args: string[], o: { cwd?: string; timeoutMs?: 
     let timer: NodeJS.Timeout | null = null;
     const finish = (r: RunResult) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); resolve(r); };
     const killTree = (sig: NodeJS.Signals) => { if (child.pid) { try { process.kill(-child.pid, sig); return; } catch { /* gone */ } } try { child.kill(sig); } catch { /* dead */ } };
-    timer = o.timeoutMs ? setTimeout(() => { timedOut = true; killTree('SIGKILL'); }, o.timeoutMs) : null;
+    timer = o.timeoutMs ? setTimeout(() => {
+      timedOut = true;
+      killTree('SIGKILL');
+      // One that left the group (setsid) lives on and may hold the pipes: the limit still holds.
+      setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); child.unref(); finish({ code: null, stdout, stderr, timedOut }); }, 1000).unref();
+    }, o.timeoutMs) : null;
     child.stdout.on('data', (d) => { const s = d.toString('utf-8'); stdout += s; o.onStdout?.(s); });
     child.stderr.on('data', (d) => { stderr += d.toString('utf-8'); });
     child.on('close', (code) => finish({ code, stdout, stderr, timedOut }));

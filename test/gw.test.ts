@@ -505,6 +505,118 @@ test('landHook: a lost push race builds the land again on the new base and runs 
   assert.equal(git(fx.origin('a'), ['show', 'main:version.txt']), '3', 'the version is worked out on the new base');
 });
 
+// ── quickCheck ───────────────────────────────────────────────────────────────
+
+const landOf = (fx: Fixture) => readEventsOf(fx).find((e) => e.event === 'land');
+const readEventsOf = (fx: Fixture): Array<{ event: string; details: any }> =>
+  fs.readFileSync(path.join(fx.root, '.gw', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+
+test('quickCheck: runs on the merged result with the landHook files, --no-check too, and the land says so', async () => {
+  // Passes only when it sees both sides of the merge and the hook's file.
+  const check = ['bash', '-c', 'test -e feature.txt && test -e other.txt && test -e version.txt && echo "$GW_SESSION $GW_BASE $(echo $GW_CHANGED_FILES)" >> "$GW_MARK_DIR/check"'];
+  const fx = makeFixture({ repos: { a: { gate: ['bash', '-c', 'touch "$GW_MARK_DIR/gate"'], landHook: versionHook, quickCheck: check } } });
+  const env = { GW_MARK_DIR: fx.root };
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n');
+  fs.writeFileSync(path.join(fx.co('a'), 'other.txt'), 'main moved\n');
+  git(fx.co('a'), ['add', '-A']); git(fx.co('a'), ['commit', '-q', '-m', 'other']); git(fx.co('a'), ['push', '-q', 'origin', 'main']);
+  const d = await gw(fx, ['done', id, '--no-check', '-m', 'feat: x'], { env });
+  assert.equal(d.code, 0, d.stderr);
+  assert.ok(!fs.existsSync(path.join(fx.root, 'gate')), '--no-check still skips the gate');
+  assert.equal(fs.readFileSync(path.join(fx.root, 'check'), 'utf8'), `${id} origin/main feature.txt version.txt\n`);
+  assert.equal(landOf(fx)!.details.gate, 'quick');
+  assert.equal(landOf(fx)!.details.landed[0].quick_check, 'passed');
+});
+
+test('quickCheck failing pushes nothing, keeps the session and shows the end of its output; a reason lands it anyway', async () => {
+  const fx = makeFixture({ repos: { a: { quickCheck: ['bash', '-c', 'for i in $(seq 40); do echo "line $i"; done; echo "rules.py: too long" >&2; exit 3'] } } });
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n');
+  const d = await gw(fx, ['done', id, '--no-check', '-m', 'feat: x']);
+  assert.notEqual(d.code, 0);
+  assert.match(d.stderr, /quick check failed \(exit 3\) on the merged result/);
+  const end = d.stderr.slice(d.stderr.indexOf('did NOT land'));
+  assert.match(end, /line 40[\s\S]*rules\.py: too long/);
+  assert.doesNotMatch(end, /line 20\n/);
+  assert.equal(git(fx.origin('a'), ['rev-list', '--count', 'main']), '1');
+  assert.ok(fs.existsSync(fx.sessionDir(id)));
+  for (const bad of [[], [''], ['--no-check']]) {
+    const r = await gw(fx, ['done', id, '--skip-quick-check', ...bad]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /needs its reason/);
+  }
+  const s = await gw(fx, ['done', id, '--no-check', '--skip-quick-check', 'rules.py crashes on\n empty files', '-m', 'feat: x']);
+  assert.equal(s.code, 0, s.stderr);
+  assert.match(git(fx.origin('a'), ['log', '-1', '--format=%B', 'main']), /Quick-Check-Skipped: rules\.py crashes on empty files/);
+  assert.equal(landOf(fx)!.details.gate, 'skipped');
+  assert.equal(landOf(fx)!.details.quick_check_skipped, 'rules.py crashes on empty files');
+});
+
+test('quickCheck has a hard limit, and at the limit the land is refused', async () => {
+  const fx = makeFixture({ repos: { a: { quickCheck: ['bash', '-c', 'sleep 60'] } } });
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n');
+  const d = await gw(fx, ['done', id, '-m', 'feat: x'], { env: { GW_QUICK_CHECK_MS: '500' } });
+  assert.notEqual(d.code, 0);
+  assert.match(d.stderr, /quick check TIMED OUT/);
+  assert.equal(git(fx.origin('a'), ['rev-list', '--count', 'main']), '1');
+});
+
+test('quickCheck: the limit holds for a child that left the group with the output open', async () => {
+  const fx = makeFixture({ repos: { a: { quickCheck: ['bash', '-c', 'setsid sleep 25 & sleep 60'] } } });
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n');
+  const t0 = Date.now();
+  const d = await gw(fx, ['done', id, '-m', 'feat: x'], { env: { GW_QUICK_CHECK_MS: '500' } });
+  assert.notEqual(d.code, 0);
+  assert.match(d.stderr, /quick check TIMED OUT/);
+  assert.ok(Date.now() - t0 < 15000, `took ${Date.now() - t0} ms`);
+});
+
+test('quickCheck: a change with a very long list of files is checked as everything', async () => {
+  const fx = makeFixture({ repos: { a: { quickCheck: ['bash', '-c', 'test "$GW_CHANGED_FILES" = .'] } } });
+  const id = await startSession(fx);
+  const dir = path.join(fx.wt(id, 'a'), 'd'.repeat(200));
+  fs.mkdirSync(dir);
+  for (let i = 0; i < 600; i++) fs.writeFileSync(path.join(dir, `f${i}`), '');
+  const d = await gw(fx, ['done', id, '--no-check', '-m', 'feat: x']);
+  assert.equal(d.code, 0, d.stderr);
+});
+
+test('gw run: a long command is cut between words, never inside a token', async () => {
+  const fx = makeFixture({ repos: { a: {} } });
+  const secret = 'ghp_' + 'a1B2c3'.repeat(6);
+  await gw(fx, ['run', '--', 'echo', 'x'.repeat(270), secret]);
+  const log = fs.readFileSync(path.join(fx.root, '.gw', 'events.jsonl'), 'utf8');
+  assert.match(log, /xxx \.\.\."/);
+  assert.ok(!log.includes('ghp_'), 'part of a token was logged');
+});
+
+test('quickCheck: files the check leaves behind never land, not after a lost push race either', async () => {
+  const fx = makeFixture({ repos: { a: { landHook: ['bash', '-c', 'echo 1 > version.txt'], quickCheck: ['bash', '-c', 'mkdir -p cache/x && echo c > cache/x/f && echo l > check.log'] } } });
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'feature.txt'), 'x\n');
+  const d = await gw(fx, ['done', id, '--simulate-push-reject', '-m', 'feat: x']);
+  assert.equal(d.code, 0, d.stderr);
+  const files = git(fx.origin('a'), ['ls-tree', '-r', '--name-only', 'main']).split('\n');
+  assert.ok(files.includes('feature.txt') && files.includes('version.txt'), files.join());
+  assert.ok(!files.some((f) => /cache|check\.log/.test(f)), files.join());
+});
+
+test('quickCheck: a lost push race checks the new merge again, and one that breaks together does not land', async () => {
+  // Each side is fine alone; together (both files) the check fails.
+  const racer = 'if [ ! -e "$GW_MARK_DIR/raced" ]; then touch "$GW_MARK_DIR/raced"; b=$(echo x | git hash-object -w --stdin); t=$( (git ls-tree "$GW_BASE"; printf "100644 blob %s\\ttheirs.txt\\n" "$b") | git mktree); c=$(git -c user.name=o -c user.email=o@x commit-tree "$t" -p "$GW_BASE" -m theirs); git push -q origin "$c:refs/heads/main"; fi; ';
+  const fx = makeFixture({ repos: { a: { quickCheck: ['bash', '-c', racer + 'echo ran >> "$GW_MARK_DIR/check"; ! { test -e mine.txt && test -e theirs.txt; }'] } } });
+  const env = { GW_MARK_DIR: fx.root };
+  const id = await startSession(fx);
+  fs.writeFileSync(path.join(fx.wt(id, 'a'), 'mine.txt'), 'x\n');
+  const d = await gw(fx, ['done', id, '--no-check', '-m', 'feat: x'], { env });
+  assert.notEqual(d.code, 0);
+  assert.match(d.stderr, /quick check failed/);
+  assert.equal(fs.readFileSync(path.join(fx.root, 'check'), 'utf8'), 'ran\nran\n');
+  assert.equal(git(fx.origin('a'), ['log', '-1', '--format=%s', 'main']), 'theirs', 'only the other land is there');
+});
+
 test('stamp gate: a stamp written with plain git (the README recipe, no gw) counts the same', async () => {
   const { fx, env, marks, events } = stampFixture();
   const id = await startSession(fx);
@@ -1453,6 +1565,30 @@ test('gw run inside a turn runs at once when its turn covers it, and is refused 
   const refused = await gw(fx, ['run', '--shared', '--', 'bash', '-c', inner('--alone -- true')]);
   assert.notStrictEqual(refused.code, 0);
   assert.match(refused.stderr, /runs inside turn #\d+ .* does not cover alone/);
+});
+
+test('looking at the queue changes nothing in its folder, so whoever watches it is not woken', async () => {
+  const fx = makeFixture({});
+  const dir = path.join(fx.root, 'watched-turns');
+  fs.mkdirSync(dir);
+  const env = { GW_TURNS_DIR: dir };
+  const dead = sh('bash', ['-c', 'echo $$']);
+  fs.writeFileSync(path.join(dir, '1.json'), JSON.stringify({ id: '1', seq: 1, mode: 'alone', uses: [], why: '', cmd: 'x', cwd: '/', workspace: null, session: null, pid: Number(dead), pidStart: '1', jobPid: null, jobStart: null, jobGroup: false, queuedAt: new Date().toISOString(), startedAt: null }));
+  const seen = () => `${fs.statSync(dir).mtimeMs} ${fs.readdirSync(dir).join()}`;
+  const before = seen();
+  const changes: string[] = [];
+  const w = fs.watch(dir, (_e, f) => { changes.push(String(f)); });
+  const st = await gw(fx, ['status', '--json'], { env });
+  w.close();
+  assert.equal(st.code, 0, st.stderr);
+  assert.deepStrictEqual(JSON.parse(st.stdout).turns, [], 'a dead turn is not listed');
+  assert.equal(seen(), before);
+  assert.deepStrictEqual(changes, []);
+  // The next turn taken clears the dead one away, and its own file carries the version.
+  const r = await gw(fx, ['run', '--', 'bash', '-c', 'cp "$GW_TURNS_DIR/$GW_TURN.json" "$GW_TURNS_DIR/copy"'], { env });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'copy'), 'utf8')).v, 1);
+  assert.ok(!fs.existsSync(path.join(dir, '1.json')));
 });
 
 test('a turn outlives a killed gw while its job runs, and is given up when the job ends', async () => {
