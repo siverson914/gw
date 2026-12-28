@@ -1,6 +1,6 @@
 {
   "name": "@siverson914/gw",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Grove Workspace — parallel, isolated agent work-sessions across many git repos, with a safe one-shot land and a deploy-readiness check.",
   "type": "module",
   "bin": {
@@ -9,7 +9,7 @@
   "scripts": {
     "gw": "tsx src/gw.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/gw.test.ts"
+    "test": "node --import tsx --test test/gw.test.ts test/safe-land.test.ts test/held-work.test.ts"
   },
   "engines": {
     "node": ">=18"

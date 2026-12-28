@@ -1,0 +1,30 @@
+#!/bin/sh
+# gw pre-push hook (written by `gw setup`; edits here are overwritten).
+# Refuses a push to this repo's base branch unless gw's own land is doing it, so work
+# reaches it gated and its session is known to have landed. The base is git config
+# gw.base; without it nothing is refused. Any other branch, tag or ref passes.
+# A person who means it: GW_ALLOW_MAIN=1 git push ...
+# A hook that was here before gw's is kept as gw-chained/pre-push and still runs.
+refs=$(cat)
+base=$(git config --get gw.base 2>/dev/null)
+# One form for every way to write a remote's address: host/owner/repo.
+plain() { printf '%s\n' "$1" | sed -e 's#^[a-z+]*://##' -e 's#^[^/@]*@##' -e 's#^\([^/:]*\):[0-9][0-9]*/#\1/#' -e 's#^\([^/:]*\):#\1/#' -e 's#/*$##' -e 's#\.git$##'; }
+if [ -n "$base" ] && [ "${GW_LAND_PUSH:-}" != 1 ] && [ "${GW_ALLOW_MAIN:-}" != 1 ]; then
+  if [ "$1" = origin ] || [ "$(plain "$2")" = "$(plain "$(git remote get-url --push origin 2>/dev/null)")" ]; then
+    while read -r _local _lsha remote _rsha; do
+      [ "$remote" = "refs/heads/$base" ] || continue
+      echo "gw: a push to $base by hand is refused: land it with land_task / gw land (gw land <WT-id>, or gw done inside the session). Nothing was pushed. If gw itself was landing, it is an older gw (before 0.8.0) or one that started before gw was updated: run the same command again with the current gw. A person who means it: GW_ALLOW_MAIN=1 git push ..." >&2
+      exit 1
+    done <<REFS
+$refs
+REFS
+  fi
+fi
+here=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P) || exit 0
+next="$here/gw-chained/pre-push"
+[ -x "$next" ] || exit 0
+# The chained hook may itself call a copy of this one that its tool kept: run it once.
+[ "${GW_PRE_PUSH_CHAIN:-}" = "$next" ] && exit 0
+GW_PRE_PUSH_CHAIN=$next
+export GW_PRE_PUSH_CHAIN
+if [ -n "$refs" ]; then printf '%s\n' "$refs" | "$next" "$@"; else "$next" "$@" </dev/null; fi

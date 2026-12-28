@@ -51,8 +51,11 @@ import {
   assertIsolatedSession, isSessionWorktree, type RepoKey, type RunResult,
   sessionDir, sessionRepoDir, withRepoLandLock, stagedLinkPaths,
   landTmpRoot, landTmpDir, sweepLandTmp, activityLabel, toolchainArgv,
-  relinkSession, type RelinkReport,
+  relinkSession, uncommitted, type RelinkReport,
+  branchWork, hiddenEdits, strayFiles, strayNote,
 } from './lib/worktrees.js';
+import { installPrePush } from './lib/prepush.js';
+import { missingDepsHint } from './lib/deps.js';
 import { promptBox } from './lib/prompt-box.js';
 import { acquire, release, recordJob, listTurns, turnLine, whereIs, type Held, type TurnMode, type TurnRequest, type TurnView } from './lib/turns.js';
 import { conventional, sessionSummary } from './lib/message.js';
@@ -635,6 +638,9 @@ async function cmdStart(flags: Flags): Promise<void> {
   else if (!flags.new && !scripted) resumeId = resolveSessionFromCwd(WORKTREES_DIR, process.cwd());
 
   if (resumeId) {
+    // A worktree folder someone deleted comes back, on the commits its branch still holds.
+    const missing = REPO_KEYS.filter((k) => !fs.lstatSync(sessionRepoDir(WORKTREES_DIR, resumeId, k), { throwIfNoEntry: false }));
+    if (missing.length) await ensureSession(WORKTREES_DIR, resumeId, `gw/${resumeId}`, missing);
     await assertIsolatedSession(WORKTREES_DIR, resumeId, REPO_KEYS);
     const selected = readSessionAgent(resumeId);
     const agent = WS.agents[selected.agent];
@@ -712,6 +718,10 @@ interface Pending { repo: RepoKey; wt: string; branch: string; name: string; }
 
 // Gate timeout: 25 min default (an iOS gate on a Mac busy with parallel sessions ran past 12). GW_GATE_TIMEOUT_MS overrides — primarily so the test
 // harness can exercise the timeout path in milliseconds instead of minutes.
+/** The end of a failed gate's stderr, which is otherwise not shown. */
+function showErr(stderr: string): void {
+  if (stderr.trim()) process.stderr.write(stderr.trim().split('\n').slice(-40).join('\n') + '\n');
+}
 function gateTimeoutMs(configured: number | null = null): number {
   const v = parseInt(process.env.GW_GATE_TIMEOUT_MS ?? '', 10);
   if (Number.isFinite(v) && v > 0) return v;
@@ -749,6 +759,7 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
 
   // Reap any ephemeral land worktrees a crashed `gw done` left behind, in every repo.
   for (const repo of REPO_KEYS) await sweepLandTmp(REPOS[repo].dir);
+  await refreshPushHooks();
 
   // 1. For THIS session's repos: stage + commit pending edits, keep the ones ahead
   // of origin/<base> — those are what we'll land.
@@ -756,6 +767,7 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
   // "nothing to land", and its worktree is then force-removed. A failed `git add` or
   // `git commit` (a held index.lock, a hook, no identity) once read as an empty session
   // and deleted the uncommitted edits. So anything unclear stops and keeps the session.
+  const headsBefore = await sessionHeads(session);
   const pending: Pending[] = [];
   const keep = (repo: RepoKey, wt: string, why: string): never =>
     die(`[${repo}] ${why}\nNothing was merged and ${session} is kept, with its files as they were: ${wt}\nFix that, then re-run gw done.`);
@@ -767,7 +779,11 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
   for (const repo of REPO_KEYS) {
     const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
     const st = fs.lstatSync(wt, { throwIfNoEntry: false });
-    if (!st) continue;
+    if (!st) {
+      const { held } = await branchWork(REPOS[repo].dir, branch, REPOS[repo].base);
+      if (held) keep(repo, wt, `its worktree folder is missing, but ${held}. gw start ${session} --no-launch puts the folder back with them.`);
+      continue;
+    }
     if (!(await isSessionWorktree(wt, REPOS[repo].dir, branch))) {
       // A symlink is safe to skip (removal drops the link, never its target). A real
       // directory is not: teardown would delete whatever is in it.
@@ -787,6 +803,14 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
       await mustGit(repo, wt, ['reset', '-q', 'HEAD', '--', rel]);
       if (trackedInHead) log(`[${repo}] linked path '${rel}' is TRACKED in ${repo} — staged change dropped (NOT committed or deleted). Fix: add it to ${repo}/.gitignore and \`git rm --cached ${rel}\` in a deliberate commit so gw can symlink it cleanly.`);
       else log(`[${repo}] linked path '${rel}' was staged — unstaged (linked deps/env never land).`);
+    }
+    // A git repo made inside the worktree is recorded as a bare commit id: the files would
+    // not land, and their only copy would go with the worktree.
+    const nested = await nestedRepos(wt, `origin/${REPOS[repo].base}`);
+    if (nested === null) keep(repo, wt, 'git could not list what is staged.');
+    if (nested?.length) {
+      await git(wt, ['reset', '-q', 'HEAD', '--', ...nested]);
+      keep(repo, wt, `${nested.join(', ')}: a git repo of its own inside this one, so its files would not land. Move it out of the worktree, or delete its .git to land the files (after git rm --cached, if it was committed), or add it with git submodule add.`);
     }
     if ((await git(wt, ['diff', '--cached', '--quiet'])).code !== 0) await mustGit(repo, wt, ['commit', '-m', `wip: ${session}`]);
     if (parseInt(await mustGit(repo, wt, ['rev-list', '--count', `origin/${REPOS[repo].base}..HEAD`]), 10) > 0) {
@@ -815,9 +839,13 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
     return;
   }
   if (!pending.length) {
+    // Looked at again right before the removal: an agent may still be writing.
+    let held = await newSince(session, branch, headsBefore);
+    if (!held.length) held = await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
+    if (held.length) die(`nothing was merged in ${session}, but it still holds work, so it is kept:\n  ${held.join('\n  ')}\nRun gw done again, or gw abort ${session} to throw it away.`);
     log(`nothing to merge in ${session}.`);
-    await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
     landing = null; record('land', session, { repos: [], landed: [], pr: false });
+    if (flags.json) console.log(JSON.stringify({ session, repos: [], landed: [], pr: false }));
     return finishCd(flags);
   }
   log(`${session} changed: ${pending.map((p) => p.repo).join(', ')}`);
@@ -920,7 +948,9 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
         // --no-renames: a moved file is listed under BOTH paths. With rename detection git
         // names only the new one, so a file moved out of a path a gate cares about (into
         // docs/, say) would hide that the old path changed.
-        const changedFiles = (await gitOut(p.wt, ['diff', '--name-only', '--no-renames', `origin/${base}...HEAD`])).split('\n').filter(Boolean);
+        const diff = await git(p.wt, ['diff', '--name-only', '--no-renames', `origin/${base}...HEAD`]);
+        if (diff.code !== 0) die(`[${p.repo}] git could not list the changed files, so the gate would not know what to test: ${diff.stderr.trim()}`);
+        const changedFiles = diff.stdout.split('\n').filter(Boolean);
         const recheckCmd = recheck.has(p.repo) ? REPOS[p.repo].stampRecheck : null;
         const useQuick = !recheckCmd && (flags.quick || REPOS[p.repo].gateQuickDefault) && !flags.full;
         const scoped = useQuick ? REPOS[p.repo].gateQuick : null;
@@ -941,12 +971,12 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
           try { return await run(argv[0], argv.slice(1), { cwd: p.wt, timeoutMs, env: gateEnv, onStdout: (s) => process.stderr.write(s) }); } finally { ranMs = Date.now() - t0; }
         }));
         record('gate', session, { repo: p.repo, gate: label, cmd: gate.join(' '), ok: !g.timedOut && g.code === 0, exit: g.code, timed_out: g.timedOut, duration_ms: ranMs });
-        if (g.timedOut || g.code !== 0) logTimings();
+        if (g.timedOut || g.code !== 0) { logTimings(); showErr(g.stderr); }
         // A timeout SIGKILLs the process tree and surfaces as `code: null` — say so
         // explicitly instead of the cryptic "gate failed (exit null)" (which historically
         // meant an OOM-killed or hung suite and sent people down the wrong path).
         if (g.timedOut) die(`[${p.repo}] ${label} TIMED OUT after ${fmtMs(timeoutMs)} and was killed. A hung suite or starved test resource, not a test failure. Re-run, or skip with --no-check. Nothing was merged.`);
-        if (g.code !== 0) die(`[${p.repo}] ${label} failed (exit ${g.code}). Fix and re-run, or skip with --no-check. Nothing was merged.`);
+        if (g.code !== 0) die(`[${p.repo}] ${label} failed (exit ${g.code}). ${missingDepsHint(REPOS[p.repo], gate, g) ?? 'Fix and re-run, or skip with --no-check.'} Nothing was merged.`);
         log(`[${p.repo}] ${label} passed.`);
       }
 
@@ -962,7 +992,8 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
           const d = await repoLocked(sg.repo, () => run(argv[0], argv.slice(1), { cwd: wt, timeoutMs: Math.min(gateTimeoutMs(), 5 * 60_000), onStdout: (s) => process.stderr.write(s) }));
           record('gate', session, { repo: sg.repo, gate: 'session gate', cmd: cmd.join(' '), ok: !d.timedOut && d.code === 0, exit: d.code, timed_out: d.timedOut, duration_ms: Date.now() - t0 });
           if (d.timedOut) die(`session gate TIMED OUT after ${fmtMs(Math.min(gateTimeoutMs(), 5 * 60_000))} and was killed (${cmd.join(' ')}). Re-run gw done. Nothing was merged.`);
-          if (d.code !== 0) die(`session gate failed (${cmd.join(' ')}). Fix, commit any regenerated files, then re-run gw done. Nothing was merged.`);
+          if (d.code !== 0) showErr(d.stderr);
+          if (d.code !== 0) die(`session gate failed (${cmd.join(' ')}). ${missingDepsHint(REPOS[sg.repo], cmd, d) ?? 'Fix, commit any regenerated files, then re-run gw done.'} Nothing was merged.`);
         }
         log(`[${sg.repo}] session gate passed.`);
       }
@@ -1040,14 +1071,23 @@ async function cmdDone(flags: Flags, mode: 'land' | 'submit' = 'land', round = 1
     }
     failed.push(...moved.map((r) => `${r}: origin/${REPOS[r].base} moved after the gate in each of ${LAND_ROUNDS} rounds; nothing untested was pushed. Run it again.`));
   }
-  if (!failed.length) await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch);
+  // What landed is what the branch held when the gate ran. An edit or a commit made since
+  // (while the gate or the land ran) is not in it, and removing the session would lose it.
+  let kept = failed.length ? [] : await newSince(session, branch, gatedHeads);
+  if (!failed.length && !kept.length) kept = await removeSession(WORKTREES_DIR, session, REPO_KEYS, branch, { landed: gatedHeads });
+  if (kept.length && !flags.pr) for (const f of facts) if (f.sha) await onTopOfLand(session, f.repo, gatedHeads[f.repo], f.sha);
   logTimings();
   if (landed.length) log(flags.pr ? `PR opened: ${landed.join(', ')}` : `merged + pushed: ${landed.join(', ')}`);
+  const version = facts.map((f) => f.version).find(Boolean);
+  if (version) log(`version: ${version}`);
+  if (kept.length) log(`WARNING: ${session} is KEPT: it still holds work that did NOT land:\n  ${kept.join('\n  ')}\nRun gw done again to land them, or gw abort ${session} to throw them away.`);
   if (!failed.length) {
     landing = null;
     // With --no-check every landed repo's quickCheck may still have passed: "quick".
     const quick = flags.noCheck && facts.length > 0 && facts.every((f) => f.quick_check === 'passed');
-    record('land', session, { repos: landed, landed: facts, pr: !!flags.pr, gate: quick ? 'quick' : gateWas, ...(flags.skipQuickCheck ? { quick_check_skipped: flags.skipQuickCheck } : {}), ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt });
+    const landEvent = { repos: landed, landed: facts, pr: !!flags.pr, ...(version ? { version } : {}), ...(kept.length ? { kept } : {}), gate: quick ? 'quick' : gateWas, ...(flags.skipQuickCheck ? { quick_check_skipped: flags.skipQuickCheck } : {}), ...(stamps.length ? { stamps } : {}), duration_ms: Date.now() - startedAt };
+    record('land', session, landEvent);
+    if (flags.json) console.log(JSON.stringify({ session, ...landEvent }));
   }
   if (failed.length) die(`did NOT land:\n  ${failed.join('\n  ')}\n(any repos listed above as landed are already done; ${session} kept for the rest.)`);
   if (!flags.pr) await dropPushedBranch(session);
@@ -1077,11 +1117,28 @@ async function fetchSession(session: string): Promise<void> {
   if (!Object.keys(found).length) die(`${branch} is not on origin in any repo: the builder runs gw submit, which pushes it. Nothing was merged.`);
   try { await ensureSession(WORKTREES_DIR, session, branch, REPO_KEYS); } catch (e) { die(e instanceof Error ? e.message : String(e)); }
   await assertIsolatedSession(WORKTREES_DIR, session, REPO_KEYS);
-  fs.writeFileSync(marker, `fetched from origin ${branch}\n`);
+  // The commits earlier fetches put here; anything else on the branch was made here.
+  const known = ((() => { try { return fs.readFileSync(marker, 'utf-8'); } catch { return ''; } })().match(/\b[0-9a-f]{40,64}\b/g) ?? []);
+  fs.writeFileSync(marker, `fetched from origin ${branch}\n${Object.values(found).join('\n')}\n`);
   for (const repo of REPO_KEYS) {
     const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
     await git(wt, ['merge', '--abort']); // a conflict an earlier try left
+    // Edits someone made here (or a gate left) are put aside, not reset away.
+    if (fs.existsSync(path.join(wt, '.git')) && (await uncommitted(wt, REPOS[repo].linkPaths)).length) {
+      const s = await git(wt, ['stash', 'push', '-q', '-u', '-m', `gw: left in ${session} before a fetch`, '--', '.', ...REPOS[repo].linkPaths.map((l) => `:(exclude)${l}`)]);
+      if (s.code !== 0) die(`[${repo}] ${wt} holds uncommitted changes and git could not stash them, so nothing was fetched over them: ${s.stderr.trim()}`);
+      log(`[${repo}] ${wt} held uncommitted changes; they are in git stash (git -C ${REPOS[repo].dir} stash list).`);
+    }
     const to = found[repo] ?? `origin/${REPOS[repo].base}`;
+    const hidden = await hiddenEdits(wt, REPOS[repo].linkPaths);
+    if (hidden.length) die(`[${repo}] ${wt} holds edits a fetch could overwrite, so nothing was fetched over them: ${hidden.join(', ')}`);
+    const own = await git(wt, ['rev-list', '--count', 'HEAD', '--not', to, `origin/${REPOS[repo].base}`, ...known]);
+    if (own.code !== 0 || own.stdout.trim() !== '0') {
+      const head = await gitOut(wt, ['rev-parse', 'HEAD']);
+      const ref = `refs/gw/kept/${session}/${head.slice(0, 12)}`;
+      if (!head || (await git(wt, ['update-ref', ref, head])).code !== 0) die(`[${repo}] ${wt} holds commits made here, and git could not save them under ${ref}, so nothing was fetched over them.`);
+      log(`[${repo}] ${session} held commits made on this machine; they are not in what lands, and are kept as ${ref} (git -C ${REPOS[repo].dir} log ${ref}).`);
+    }
     const r = await git(wt, ['reset', '-q', '--hard', to]);
     if (r.code !== 0) die(`[${repo}] could not set ${wt} to ${to}: ${r.stderr.trim()}`);
     if (found[repo]) log(`[${repo}] fetched ${branch} at ${found[repo]}`);
@@ -1131,17 +1188,56 @@ async function sessionHeads(session: string): Promise<Record<string, string>> {
   }
   return heads;
 }
+/** Put a kept session's branch on top of the land it was squashed into, so its next land
+ *  carries only what is new instead of conflicting with its own earlier lines. The files in
+ *  the worktree keep their edits; when git can't do that cleanly, nothing is changed. */
+async function onTopOfLand(session: string, repo: RepoKey, gated: string, landedSha: string): Promise<void> {
+  const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
+  const tree = await git(wt, ['merge-tree', '--write-tree', `--merge-base=${gated}`, 'HEAD', landedSha]);
+  if (tree.code !== 0) return;
+  const c = await git(wt, ['commit-tree', tree.stdout.trim(), '-p', 'HEAD', '-p', landedSha, '-m', `wip: ${session}, on top of what landed`]);
+  if (c.code === 0) await git(wt, ['reset', '-q', '--keep', c.stdout.trim()]);
+}
+/** What the session's worktrees hold beyond `heads`, the commits that landed: uncommitted
+ *  or new files, later commits, another branch checked out. Empty: safe to remove. */
+async function newSince(session: string, branch: string, heads: Record<string, string>): Promise<string[]> {
+  const out: string[] = [];
+  for (const repo of REPO_KEYS) {
+    const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
+    const st = fs.lstatSync(wt, { throwIfNoEntry: false });
+    if (!st) { const w = await branchWork(REPOS[repo].dir, branch, REPOS[repo].base, heads[repo]); if (w.held) out.push(`${repo}: ${w.held}`); }
+    if (!st || st.isSymbolicLink()) continue; // removal drops a link, never its target
+    if (!(await isSessionWorktree(wt, REPOS[repo].dir, branch))) { out.push(`${repo}: not on '${branch}' any more: ${wt}`); continue; }
+    const files = [...await uncommitted(wt, REPOS[repo].linkPaths), ...await hiddenEdits(wt, REPOS[repo].linkPaths)];
+    if (files.length) out.push(`${repo}: ${files.slice(0, 5).map((f) => f.trim()).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''}`);
+    const head = await gitOut(wt, ['rev-parse', 'HEAD']);
+    if (!head) out.push(`${repo}: git could not read its HEAD`);
+    else if (head !== heads[repo]) out.push(`${repo}: commits made since`);
+  }
+  const stray = strayFiles(WORKTREES_DIR, session, REPO_KEYS);
+  if (stray.length) out.push(strayNote(stray));
+  return out;
+}
+/** Paths staged or committed since `base` as a bare commit id (a git repo inside this one)
+ *  that no .gitmodules entry explains. Null when git can't say. */
+async function nestedRepos(wt: string, base: string): Promise<string[] | null> {
+  const from = await git(wt, ['merge-base', base, 'HEAD']);
+  const d = from.code === 0 ? await git(wt, ['diff', '--cached', '--raw', '--no-renames', '--ignore-submodules=none', '-z', from.stdout.trim()]) : from;
+  if (d.code !== 0) return null;
+  const f = d.stdout.split('\0');
+  const links: string[] = [];
+  for (let i = 0; i + 1 < f.length; i += 2) if (/^:(?!160000)\d+ 160000 /.test(f[i])) links.push(f[i + 1]);
+  if (!links.length) return [];
+  const known = (await gitOut(wt, ['config', '-f', '.gitmodules', '--get-regexp', '\\.path$'])).split('\n').map((l) => l.slice(l.indexOf(' ') + 1));
+  return links.filter((l) => !known.includes(l));
+}
 /** Whether any worktree of the session has changes `git add -A` would pick up (the
  *  linked deps and env, which never land, aside). */
 async function sessionChanged(session: string): Promise<boolean> {
   for (const repo of REPO_KEYS) {
     const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
     if (!fs.existsSync(path.join(wt, '.git'))) continue;
-    const links = REPOS[repo].linkPaths;
-    for (const line of (await gitOut(wt, ['status', '--porcelain'])).split('\n').filter(Boolean)) {
-      const p = line.slice(3).replace(/\/$/, '');
-      if (!links.some((l) => p === l || p.startsWith(`${l}/`))) return true;
-    }
+    if ((await uncommitted(wt, REPOS[repo].linkPaths)).length) return true;
   }
   return false;
 }
@@ -1452,7 +1548,7 @@ async function syncUnchanged(session: string, branch: string, pending: Pending[]
 // the session is left intact and the reason is returned.
 // What a land did in one repo, for the `land` event: the commit it pushed, how many
 // of the session's own commits it squashed, and its size.
-interface LandFacts { repo: string; sha: string | null; commits: number; files: number; added: number; deleted: number; quick_check?: string }
+interface LandFacts { repo: string; sha: string | null; commits: number; files: number; added: number; deleted: number; quick_check?: string; version?: string }
 // strict: push only the tree the gate ran on (the worktree's HEAD after the sync), and
 // return `moved` when origin/<base> no longer allows that.
 /** How long a repo's quickCheck may take: it stands between a finished land and its push. */
@@ -1484,14 +1580,28 @@ async function landRepo(p: Pending, flags: Flags, strict: boolean): Promise<{ ok
 
   if (flags.pr) {
     const remote = `gw/${await ghHandle(mainDir)}/${p.name}`;
-    if ((await git(p.wt, ['push', '-f', 'origin', `HEAD:refs/heads/${remote}`])).code !== 0) return { ok: false, reason: `push to origin/${remote} failed` };
     if (!REPOS[p.repo].slug) return { ok: false, reason: `no "slug" configured for ${p.repo} — needed to open a PR (add it to ${CONFIG_NAME})` };
+    // The PR's branch is ONE commit with the composed message: GitHub's squash button takes
+    // its default from it, and the session's own `wip:` commits ended up on <base> that way.
+    const from = await gitOut(p.wt, ['merge-base', `origin/${base}`, 'HEAD']);
+    const one = await git(p.wt, ['commit-tree', 'HEAD^{tree}', '-p', from, '-m', `${msg.trimEnd()}\n\nGw-Session: ${p.name}`]);
+    if (!from || one.code !== 0) return { ok: false, reason: `could not make the PR's commit: ${one.stderr.trim()}` };
+    const pushed = await git(p.wt, ['push', '-f', 'origin', `${one.stdout.trim()}:refs/heads/${remote}`]);
+    if (pushed.code !== 0) return { ok: false, reason: `push to origin/${remote} failed:${pushErrTail(pushed)}` };
     // Split the (possibly multi-line) message: first line is the PR title, the rest is
     // the body — otherwise a descriptive body lands verbatim in the PR title.
     const [subject, ...bodyLines] = msg.split('\n');
     const body = bodyLines.join('\n').trim();
     const prBody = `${body ? `${body}\n\n` : ''}Opened by \`gw\`. Gate: ${flags.noCheck ? 'skipped' : 'passed'}.\n\nGw-Session: ${p.name}`;
-    const pr = await run('gh', ['pr', 'create', '--repo', REPOS[p.repo].slug, '--head', remote, '--base', base, '--title', subject, '--body', prBody], { cwd: mainDir });
+    // A session kept after an earlier --pr has one open already; the push above updated it.
+    const list = await run('gh', ['pr', 'list', '--repo', REPOS[p.repo].slug, '--head', remote, '--state', 'open', '--json', 'number,url'], { cwd: mainDir });
+    const open = ((): { number: number; url: string } | undefined => { try { return JSON.parse(list.stdout)[0]; } catch { return undefined; } })();
+    let pr: RunResult;
+    if (open) {
+      pr = await run('gh', ['pr', 'edit', String(open.number), '--repo', REPOS[p.repo].slug, '--title', subject, '--body', prBody], { cwd: mainDir });
+      log(`[${p.repo}] updated the open PR: ${open.url}${pr.code === 0 ? '' : ' (its commit is new; its title and text could not be changed)'}`);
+      pr = { ...pr, code: 0 };
+    } else pr = await run('gh', ['pr', 'create', '--repo', REPOS[p.repo].slug, '--head', remote, '--base', base, '--title', subject, '--body', prBody], { cwd: mainDir });
     process.stdout.write(pr.stdout); if (pr.stderr) process.stderr.write(pr.stderr);
     const commits = parseInt(await gitOut(p.wt, ['rev-list', '--count', '--no-merges', `origin/${base}..HEAD`]) || '0', 10);
     return pr.code === 0 ? { ok: true, facts: { repo: p.repo, sha: null, commits, files: 0, added: 0, deleted: 0 } } : { ok: false, reason: 'gh pr create failed' };
@@ -1513,28 +1623,38 @@ async function landRepo(p: Pending, flags: Flags, strict: boolean): Promise<{ ok
     // strict: the squash (before the landHook adds its files) must be the tree the gate
     // ran on, the worktree's HEAD after the sync; `moved` when origin/<base> moved since.
     const gated = await gitOut(p.wt, ['rev-parse', 'HEAD^{tree}']);
+    let version = '';
     const build = async (): Promise<{ ok: boolean; empty?: boolean; moved?: boolean; reason?: string }> => {
       const sq = await git(tmp, ['merge', '--squash', p.branch]);
       if (sq.code !== 0) return { ok: false, reason: `squash conflict — rebase the worktree: cd ${p.wt}; git fetch origin ${base}; git rebase origin/${base}` };
       // Empty squash = branch already on <base> / no net change. Nothing to land — success.
-      if (!(await gitOut(tmp, ['status', '--porcelain']))) return { ok: true, empty: true };
-      if (strict && (await gitOut(tmp, ['write-tree'])) !== gated) return { ok: false, moved: true };
+      // A git that fails or times out also prints nothing: that is a failed land.
+      const st = await git(tmp, ['status', '--porcelain']);
+      if (st.code !== 0) return { ok: false, reason: `git status failed in the land checkout (${st.timedOut ? 'timed out' : `exit ${st.code}`}): ${st.stderr.trim()}` };
+      if (!st.stdout.trim()) return { ok: true, empty: true };
+      if (strict) {
+        const tree = await git(tmp, ['write-tree']);
+        if (!gated || tree.code !== 0) return { ok: false, reason: `git could not say which tree would land: ${tree.stderr.trim()}` };
+        if (tree.stdout.trim() !== gated) return { ok: false, moved: true };
+      }
       const hook = REPOS[p.repo].landHook;
       if (hook) {
         log(`[${p.repo}] landHook: ${hook.join(' ')} ...`);
         const argv = toolchainArgv(hook, tmp);
-        const h = await run(argv[0], argv.slice(1), { cwd: tmp, timeoutMs: 5 * 60_000, env: { GW_SESSION: p.name, GW_BASE: `origin/${base}`, GW_BRANCH: p.branch }, onStdout: (s) => process.stderr.write(s) });
+        const h = await run(argv[0], argv.slice(1), { cwd: tmp, timeoutMs: 5 * 60_000, env: { GW_SESSION: p.name, GW_BASE: `origin/${base}`, GW_BRANCH: p.branch, GW_NEWS: flags.news }, onStdout: (s) => process.stderr.write(s) });
         if (h.timedOut || h.code !== 0) {
           if (h.stderr.trim()) process.stderr.write(h.stderr.trim().split('\n').slice(-20).join('\n') + '\n');
           return { ok: false, reason: `landHook ${h.timedOut ? 'TIMED OUT' : `failed (exit ${h.code})`}: ${hook.join(' ')}. Nothing was pushed.` };
         }
+        // Its last line is the version this land made; a rebuild after a lost race makes a new one.
+        version = (h.stdout.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').map((l) => l.trim()).filter(Boolean).pop() ?? '').slice(0, 200);
         if ((await git(tmp, ['add', '-A'])).code !== 0) return { ok: false, reason: 'git add after the landHook failed' };
       }
       // The squash commit names its session in a trailer (and nothing else: no other
       // attribution), so `git log` on <base> leads back to the session and its events.
       const check = REPOS[p.repo].quickCheck;
       const skipped = check && flags.skipQuickCheck ? ['--trailer', `Quick-Check-Skipped: ${flags.skipQuickCheck}`] : [];
-      if ((await git(tmp, ['commit', '-m', msg, '--trailer', `Gw-Session: ${p.name}`, ...skipped])).code !== 0) return { ok: false, reason: 'commit failed after squash (the tree had changes, which was not expected)' };
+      if ((await git(tmp, ['commit', '--cleanup=whitespace', '-m', msg, '--trailer', `Gw-Session: ${p.name}`, ...skipped])).code !== 0) return { ok: false, reason: 'commit failed after squash (the tree had changes, which was not expected)' };
       if (check && !skipped.length) {
         const why = await quickCheck(p, tmp, check);
         if (why) return { ok: false, reason: why };
@@ -1563,6 +1683,7 @@ async function landRepo(p: Pending, flags: Flags, strict: boolean): Promise<{ ok
       const st = (await gitOut(tmp, ['diff', '--shortstat', 'HEAD~1', 'HEAD']));
       const num = (re: RegExp): number => parseInt(re.exec(st)?.[1] ?? '0', 10);
       return { ok: true, facts: { repo: p.repo, sha, commits, files: num(/(\d+) files? changed/), added: num(/(\d+) insertions?/), deleted: num(/(\d+) deletions?/),
+        ...(version ? { version } : {}),
         ...(REPOS[p.repo].quickCheck ? { quick_check: flags.skipQuickCheck ? 'skipped' : 'passed' } : {}) } };
     });
   } catch (e) {
@@ -1601,7 +1722,8 @@ async function pushWithRetry(tmp: string, flags: Flags, base: string, still: () 
   let last: RunResult | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     if (!(attempt === 0 && flags.simulatePushReject)) {
-      const r = await git(tmp, ['push', 'origin', `HEAD:${base}`]);
+      // GW_LAND_PUSH: gw's pre-push hook (hooks/pre-push) lets this push to <base> through.
+      const r = await run('git', ['-C', tmp, 'push', 'origin', `HEAD:${base}`], { timeoutMs: 60_000, env: { GW_LAND_PUSH: '1' } });
       if (r.code === 0) return { ok: true };
       last = r;
       // Only a non-fast-forward is worth a fetch+rebase+retry. Bail immediately on
@@ -1698,9 +1820,14 @@ async function cmdAbort(flags: Flags): Promise<void> {
       if (unlanded.length) {
         die(`refusing to discard ${session}: it has unlanded work (above) and no --yes was given.\nIf the user really wants it gone, re-run: gw abort ${session} --yes\nTo keep the work instead, land it with /done.`);
       }
+      const held = await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`);
+      if (held.length) die(`${session} is kept: it holds work after all:\n  ${held.join('\n  ')}`);
+      log(`discarded ${session}`);
+      record('abort', session, { unlanded });
+      return finishCd(flags);
     } else if (!(await confirm(`discard session ${session} (all repos${unlanded.length ? ', INCLUDING the unlanded work above' : ''})? [y/N] `))) { log('kept.'); return; }
   }
-  await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`);
+  await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`, { discard: true });
   log(`discarded ${session}`);
   record('abort', session, { unlanded });
   return finishCd(flags);
@@ -1786,6 +1913,22 @@ function installAgentGuidance(): void {
   for (const name of ['CLAUDE.md', 'AGENTS.md']) {
     const r = upsertAgentBlock(path.join(REPO_ROOT, name), block);
     log(`${r} gw agent guidance in ${path.join(REPO_ROOT, name)}`);
+  }
+}
+
+/** Bring pre-push hooks an older gw installed up to date; never adds one (gw setup does). */
+async function refreshPushHooks(): Promise<void> {
+  for (const k of REPO_KEYS) {
+    const r = await installPrePush(GW_HOME, REPOS[k].dir, REPOS[k].base, true);
+    if (r.state === 'updated') log(`[${k}] pre-push hook brought up to date`);
+  }
+}
+/** The git pre-push hook in every canonical checkout (lib/prepush.ts). */
+async function installPushHooks(): Promise<void> {
+  for (const k of REPO_KEYS) {
+    if (!fs.existsSync(path.join(REPOS[k].dir, '.git'))) continue;
+    const r = await installPrePush(GW_HOME, REPOS[k].dir, REPOS[k].base);
+    log(`${r.state === 'failed' || r.state === 'manual' ? '!!' : 'ok'}  ${k} pre-push hook (only gw lands on ${REPOS[k].base}) ${r.state}: ${r.note}`);
   }
 }
 
@@ -1973,7 +2116,7 @@ async function cmdSetup(flags: Flags): Promise<void> {
   if (missing) die('setup: missing required tools above; install them and re-run.');
   wireShell(flags.rc);
   installCommands();
-  if (flags.all) { setupAll(); emit('NONE'); return; }
+  if (flags.all) { await setupAll(); emit('NONE'); return; }
   if (!w || flags.force) {
     const at = w?.root ?? root;
     if (!(await scaffoldWorkspace(at, flags))) { emit('NONE'); return; }
@@ -1982,16 +2125,17 @@ async function cmdSetup(flags: Flags): Promise<void> {
   bind(w);
   installAgentGuidance();
   installClaudeGuard();
+  await installPushHooks();
   for (const k of REPO_KEYS) log(`${fs.existsSync(path.join(REPOS[k].dir, '.git')) ? 'ok' : '!!'}  ${k} repo at ${REPOS[k].dir}`);
   log(`ok workspace: ${REPO_ROOT}. Next: gw start`);
   emit('NONE');
 }
 
-// `gw setup --all`: refresh the per-workspace pieces (guidance block, write guard) in
-// every workspace gw knows on this machine. Run it after moving gw. A recorded root
+// `gw setup --all`: refresh the per-workspace pieces (guidance block, write guard,
+// pre-push hooks) in // every workspace gw knows on this machine. Run it after moving gw. A recorded root
 // with no gw.config.json any more is dropped from the list; one that fails to load is
 // reported and kept.
-function setupAll(): void {
+async function setupAll(): Promise<void> {
   const known = knownWorkspaces();
   if (!known.length) { log(`no known workspaces yet (${workspacesFile()}); run gw setup in each workspace once`); return; }
   const keep: string[] = [];
@@ -2003,6 +2147,7 @@ function setupAll(): void {
     try { bind(loadWorkspace(root)); } catch (e) { failed++; log(`!! ${root}: ${e instanceof Error ? e.message : String(e)}`); continue; }
     installAgentGuidance();
     installClaudeGuard();
+    await installPushHooks();
   }
   saveWorkspaces(keep);
   if (failed) die(`setup --all: ${failed} workspace(s) failed to load (above)`);
@@ -2125,7 +2270,7 @@ function cmdLog(flags: Flags): void {
 interface WtStatus { dir: string; branch: string; uncommitted: number; untracked: number; ahead: number; behind: number; hasUpstream: boolean; }
 
 async function worktreeStatus(wt: string): Promise<WtStatus> {
-  const porcelain = (await gitOut(wt, ['status', '--porcelain'])).split('\n').filter(Boolean);
+  const porcelain = (await gitOut(wt, ['status', '--porcelain', '--untracked-files=normal'])).split('\n').filter(Boolean);
   const untracked = porcelain.filter(l => l.startsWith('??')).length;
   const head = await gitOut(wt, ['rev-parse', '--abbrev-ref', 'HEAD']);
   const hasUpstream = (await git(wt, ['rev-parse', '--abbrev-ref', '@{u}'])).code === 0;
@@ -2268,15 +2413,35 @@ async function sessionUnlanded(session: string): Promise<string[]> {
   const unlanded: string[] = [];
   for (const repo of REPO_KEYS) {
     const wt = sessionRepoDir(WORKTREES_DIR, session, repo);
-    if (!fs.existsSync(path.join(wt, '.git'))) continue;
+    const st = fs.lstatSync(wt, { throwIfNoEntry: false });
+    if (!st || !fs.existsSync(path.join(wt, '.git'))) {
+      const { held } = await branchWork(REPOS[repo].dir, `gw/${session}`, REPOS[repo].base);
+      if (held) unlanded.push(`${repo}: ${held}, and its worktree is missing (gw start ${session} --no-launch puts it back)`);
+    }
+    if (!st) continue;
+    if (!fs.existsSync(path.join(wt, '.git'))) {
+      // Not a worktree any more, but whatever it holds would go with the session.
+      if (st.isDirectory() && fs.readdirSync(wt).some((f) => !REPOS[repo].linkPaths.includes(f))) unlanded.push(`${repo}: files in ${wt}, which is no longer a git worktree`);
+      continue;
+    }
     const s = await worktreeStatus(wt);
-    const ahead = parseInt(await gitOut(wt, ['rev-list', '--count', `origin/${REPOS[repo].base}..HEAD`]) || '0', 10);
+    // The session's branch as well as HEAD: removal deletes that branch, whatever is checked out.
+    const own = (await git(wt, ['rev-parse', '--verify', '-q', `refs/heads/gw/${session}`])).code === 0 ? [`refs/heads/gw/${session}`] : [];
+    const count = await git(wt, ['rev-list', '--count', 'HEAD', ...own, '--not', `origin/${REPOS[repo].base}`]);
+    const ahead = parseInt(count.stdout.trim() || '0', 10);
     const notes: string[] = [];
+    // Unknown must never read as "nothing here": this decides what may be removed.
+    const status = await git(wt, ['status', '--porcelain']);
+    if (status.code !== 0) notes.push(`git status failed (${status.stderr.trim().split('\n').pop()})`);
+    if (count.code !== 0) notes.push(`git could not count its commits (${count.stderr.trim().split('\n').pop()})`);
     if (s.uncommitted) notes.push(`${s.uncommitted} uncommitted`);
     if (s.untracked) notes.push(`${s.untracked} untracked`);
     if (ahead) notes.push(`${ahead} unlanded commit(s)`);
+    notes.push(...await hiddenEdits(wt, REPOS[repo].linkPaths));
     if (notes.length) unlanded.push(`${repo}: ${notes.join(', ')}`);
   }
+  const stray = strayFiles(WORKTREES_DIR, session, REPO_KEYS);
+  if (stray.length) unlanded.push(strayNote(stray));
   return unlanded;
 }
 
@@ -2317,7 +2482,12 @@ async function cmdReady(flags: Flags): Promise<void> {
       say(`!! ${session} — ${unlanded.join('; ')}${age}`);
       problems.push(`${session} has unlanded work — finish it (gw start ${session}, then /done) or discard it (gw abort ${session}).`);
     } else if (await removableIdle(session, act.last, nowSec)) {
-      await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`);
+      const held = await removeSession(WORKTREES_DIR, session, REPO_KEYS, `gw/${session}`);
+      if (held.length) {
+        say(`!! ${session}: kept, it holds work: ${held.join('; ')}`);
+        problems.push(`${session} has unlanded work: ${held.join('; ')}`);
+        continue;
+      }
       report.removed.push(session);
       say(`ok ${session}: nothing to land and idle${age}: removed`);
     } else {
@@ -2432,7 +2602,7 @@ interface Flags {
   herdr: boolean; noHerdr: boolean; noDeliver: boolean;
   accept: string[]; acceptCmds: string[]; positionals: string[]; timeout: string; after: string; note: string;
   prompt: string | null; name: string; since: string; sessionFilter: string; version: boolean;
-  message: string; summary: string; skipQuickCheck: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
+  message: string; summary: string; news: string; skipQuickCheck: string; session: string; repoFlags: string[]; rc: string; agent: string; model: string; effort: string;
   permissionMode: string; fetch: boolean; unknown: string[];
 }
 function parseFlags(argv: string[]): Flags {
@@ -2443,7 +2613,7 @@ function parseFlags(argv: string[]): Flags {
     herdr: false, noHerdr: false, noDeliver: false,
     accept: [], acceptCmds: [], positionals: [], timeout: '', after: '', note: '',
     prompt: null, name: '', since: '', sessionFilter: '', version: false,
-    message: '', summary: '', skipQuickCheck: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', fetch: false, unknown: [],
+    message: '', summary: '', news: '', skipQuickCheck: '', session: '', repoFlags: [], rc: '', agent: '', model: '', effort: '', permissionMode: '', fetch: false, unknown: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -2487,6 +2657,10 @@ function parseFlags(argv: string[]): Flags {
     else if (a === '--fetch') f.fetch = true;
     else if (a === '-m' || a === '--message') f.message = argv[++i] ?? '';
     else if (a === '--summary') f.summary = argv[++i] ?? '';
+    else if (a === '--news') {
+      f.news = argv[++i] ?? '';
+      if (Buffer.byteLength(f.news) > 100_000) die('--news is over 100 KB: it is handed to the landHook in its environment.'); // Linux: 128 KB a string
+    }
     else if (a === '--skip-quick-check') {
       f.skipQuickCheck = (argv[++i] ?? '').replace(/\s+/g, ' ').trim();
       if (!f.skipQuickCheck || f.skipQuickCheck.startsWith('-')) die('--skip-quick-check needs its reason in words: it is written into the commit.');
@@ -2505,9 +2679,12 @@ const HELP = `gw — Grove Workspace
                                               (asks first; --yes for scripts, --repo clones
                                               repos into it, --force remakes the config),
                                               install the slash commands, skills, guidance
-                                              block and write guard. Safe to re-run.
+                                              block, write guard and git pre-push hook
+                                              (only gw's lands push to the base branch; a
+                                              person who means it: GW_ALLOW_MAIN=1 git
+                                              push). Safe to re-run.
                                               --check only reports and changes nothing.
-  gw setup --all                              refresh the guidance block and write guard in
+  gw setup --all                              refresh the guidance block, guard and hook in
                                               every workspace gw has used on this machine
                                               (run it after moving gw).
   gw start [WT-id] [--no-continue] [--new]    branch every repo, choose + launch an agent
@@ -2532,7 +2709,7 @@ const HELP = `gw — Grove Workspace
                                               inside Herdr; --no-herdr launches here)
   gw done [--pr] [--no-check] [--no-sync]     merge origin/<base> in, gate, then
           [--quick|--full] [-m msg]           squash-merge each changed repo
-          [--summary text]                    (without -m the message is the session's
+          [--summary text] [--news text]      (without -m the message is the session's
                                               own summary in conventional style: its
                                               gw submit note, else --summary, else its
                                               title; the gate takes a shared turn on this
@@ -2547,6 +2724,11 @@ const HELP = `gw — Grove Workspace
                                               result of every land, --no-check too;
                                               --skip-quick-check "why" passes a broken
                                               one and writes why into the commit.
+                                              --news is handed whole to the landHook as
+                                              GW_NEWS; the last line that hook prints is
+                                              the land's version. --json prints the land's
+                                              record. A session with edits newer than its
+                                              gate is kept, never removed.
                                               A repo with "stamps" skips its gate when
                                               a passing stamp matches the exact tree
                                               to land, see gw run --stamp. If origin/<base>

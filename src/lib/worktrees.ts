@@ -426,7 +426,7 @@ export async function assertIsolatedSession(worktreesRoot: string, sessionId: st
     throw new Error(
       `session ${sessionId} is not isolated: ${bad.join(', ')} ${bad.length > 1 ? 'are' : 'is'} not a 'gw/${sessionId}' worktree ` +
       `(the session path likely resolves to a real checkout — e.g. a stray symlink to the workspace root). ` +
-      `Refusing to proceed so edits can't hit the canonical checkout. Run \`gw abort ${sessionId}\` to clear it, then start again.`,
+      `Refusing to proceed so edits can't hit the canonical checkout. If its folder is missing, \`gw start ${sessionId} --no-launch\` puts it back with its commits. Otherwise look at what is there first; \`gw abort ${sessionId}\` throws the session away.`,
     );
   }
 }
@@ -574,6 +574,29 @@ export function relinkSession(worktreesRoot: string, sessionId: string, repos: R
   return out;
 }
 
+/** Link a repo's gitignored deps/env (linkPaths) from its checkout into the worktree `wt`. */
+function linkDeps(cfg: Workspace['repos'][string], wt: string): void {
+  // ALWAYS (re)link gitignored deps/env (converge, don't just skip), so a
+  // half-provisioned worktree (crashed mid-create) or a hand-deleted symlink is
+  // restored on the next call instead of silently leaving the gate without deps.
+  for (const rel of cfg.linkPaths) {
+    const src = path.join(cfg.dir, rel), dst = path.join(wt, rel);
+    // An existing node_modules farm is re-synced against canonical on re-entry,
+    // so deps another session landed (and canonical installed) show up here too.
+    if (path.basename(rel) === 'node_modules' && lexists(dst) && fs.existsSync(src)) {
+      relinkNodeModules(src, dst, cfg.nmScope);
+      continue;
+    }
+    if (fs.existsSync(src) && !fs.existsSync(dst)) {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      try {
+        if (path.basename(rel) === 'node_modules') linkNodeModules(src, dst, cfg.nmScope);
+        else fs.symlinkSync(src, dst);
+      } catch { /* race / already there */ }
+    }
+  }
+}
+
 /** Create (or re-enter) a session's worktree set: for each repo, a worktree at
  *  `<worktreesRoot>/<sessionId>/<repo>` on `branch`, with gitignored deps/env
  *  symlinked in so gates can run. Idempotent: an existing isolated worktree is left
@@ -595,7 +618,12 @@ export async function ensureSession(worktreesRoot: string, sessionId: string, br
           throw new Error(`refusing to use ${repo} worktree at ${wt}: not an isolated '${branch}' worktree (it resolves to a real checkout — likely a stray symlink to the workspace root). Move or remove it, then retry.`);
         }
         if (fs.lstatSync(wt).isSymbolicLink()) fs.unlinkSync(wt);
-        else fs.rmSync(wt, { recursive: true, force: true });
+        else {
+          // A worktree that lost its .git file still holds whatever was being worked on.
+          const f = firstFile(wt, cfg.linkPaths.map((l) => path.join(wt, l)));
+          if (f) throw new Error(`refusing to replace ${wt}: it is not a git worktree but holds files (${path.relative(wt, f)}, ...). Move what you need out of it, then retry.`);
+        }
+        if (fs.existsSync(wt)) fs.rmSync(wt, { recursive: true, force: true });
       }
       await git(cfg.dir, ['worktree', 'prune']);
       // Offline, a session still starts from the last origin/<base> this
@@ -604,31 +632,17 @@ export async function ensureSession(worktreesRoot: string, sessionId: string, br
         if ((await git(cfg.dir, ['rev-parse', '--verify', '-q', `origin/${cfg.base}`])).code !== 0) throw new Error(`fetch origin ${cfg.base} failed in ${repo}`);
         process.stderr.write(`gw: fetch origin ${cfg.base} failed in ${repo}; starting from the origin/${cfg.base} last fetched\n`);
       }
-      const add = await git(cfg.dir, ['worktree', 'add', '-B', branch, wt, `origin/${cfg.base}`]);
+      // The folder is gone but its branch still holds commits: check that branch out again.
+      // -B would point it at origin/<base> and drop them.
+      const held = (await branchWork(cfg.dir, branch, cfg.base)).held;
+      if (held) process.stderr.write(`gw: ${repo}: ${held}; putting its worktree back on them\n`);
+      const add = await git(cfg.dir, held ? ['worktree', 'add', wt, branch] : ['worktree', 'add', '-B', branch, wt, `origin/${cfg.base}`]);
       if (add.code !== 0) throw new Error(`worktree add failed in ${repo}: ${add.stderr.trim().slice(0, 200)}`);
       if (!(await isSessionWorktree(wt, cfg.dir, branch))) {
         throw new Error(`provisioned ${repo} worktree at ${wt} did not come up as an isolated '${branch}' worktree`);
       }
     }
-    // ALWAYS (re)link gitignored deps/env — converge, don't just skip — so a
-    // half-provisioned worktree (crashed mid-create) or a hand-deleted symlink is
-    // restored on the next call instead of silently leaving the gate without deps.
-    for (const rel of cfg.linkPaths) {
-      const src = path.join(cfg.dir, rel), dst = path.join(wt, rel);
-      // An existing node_modules farm is re-synced against canonical on re-entry,
-      // so deps another session landed (and canonical installed) show up here too.
-      if (path.basename(rel) === 'node_modules' && lexists(dst) && fs.existsSync(src)) {
-        relinkNodeModules(src, dst, cfg.nmScope);
-        continue;
-      }
-      if (fs.existsSync(src) && !fs.existsSync(dst)) {
-        fs.mkdirSync(path.dirname(dst), { recursive: true });
-        try {
-          if (path.basename(rel) === 'node_modules') linkNodeModules(src, dst, cfg.nmScope);
-          else fs.symlinkSync(src, dst);
-        } catch { /* race / already there */ }
-      }
-    }
+    linkDeps(cfg, wt);
     // Real copies for docker-build inputs (see copyPaths).
     for (const rel of cfg.copyPaths) {
       const src = path.join(cfg.dir, rel), dst = path.join(wt, rel);
@@ -655,25 +669,144 @@ export async function ensureSession(worktreesRoot: string, sessionId: string, br
   return dir;
 }
 
-/** Tear a session down: remove each repo's worktree (git-aware), prune, drop the
- *  per-repo `branch` if given, then remove the session dir. Safe to call when some
- *  repos were never created. */
-export async function removeSession(worktreesRoot: string, sessionId: string, repos: RepoKey[] = ws.repoKeys, branch?: string): Promise<void> {
+/** What a worktree holds that no commit has: `git status` entries (new files one by one),
+ *  the linked deps and env aside, which are links and never land. When git can't say, that
+ *  is itself an entry: unknown must never read as clean, since callers delete on clean. */
+export async function uncommitted(wt: string, links: string[]): Promise<string[]> {
+  const r = await git(wt, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']);
+  if (r.code !== 0) return [`git status failed: ${(r.stderr || r.stdout).trim().split('\n').pop() || `exit ${r.code}`}`];
+  return r.stdout.split('\0').filter(Boolean)
+    .filter((e) => { const p = e.slice(3); return !links.some((l) => p === l || p.startsWith(`${l}/`)); });
+}
+
+/** A regular file somewhere under `dir` (links aren't followed), `skip` aside; null if none. */
+function firstFile(dir: string, skip: string[]): string | null {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (skip.includes(p)) continue;
+    if (e.isFile()) return p;
+    if (e.isDirectory()) { const f = firstFile(p, skip); if (f) return f; }
+  }
+  return null;
+}
+
+/** What the session branch in the checkout `dir` holds that origin/<base> does not, worktree
+ *  or no worktree. `landed`: a tip known to have landed (squashed, so git can't tell).
+ *  held null: the branch is absent, or safe to delete. Unknown counts as held. */
+export async function branchWork(dir: string, branch: string, base: string, landed?: string): Promise<{ tip: string; held: string | null }> {
+  const r = await git(dir, ['rev-parse', '--verify', '-q', `refs/heads/${branch}`]);
+  const tip = r.stdout.trim();
+  if (r.code === 1 && !r.stderr.trim()) return { tip: '', held: null };
+  if (r.code !== 0 || !tip) return { tip, held: `git could not read branch ${branch} (${r.stderr.trim().split('\n').pop() || 'no answer'})` };
+  if (tip === landed) return { tip, held: null };
+  const n = await git(dir, ['rev-list', '--count', tip, '--not', `refs/remotes/origin/${base}`]);
+  if (n.code !== 0) return { tip, held: `git could not count the commits on branch ${branch} (${n.stderr.trim().split('\n').pop() || 'no answer'})` };
+  const count = parseInt(n.stdout.trim(), 10);
+  return { tip, held: count === 0 ? null : `branch ${branch} holds ${count} commit(s) that are not on origin/${base}` };
+}
+
+/** Edited files `git status` never shows: marked skip-worktree or assume-unchanged. */
+export async function hiddenEdits(wt: string, links: string[]): Promise<string[]> {
+  const r = await git(wt, ['ls-files', '-v', '-z']);
+  if (r.code !== 0) return [`git ls-files failed: ${r.stderr.trim().split('\n').pop() || `exit ${r.code}`}`];
+  const files = r.stdout.split('\0').filter((e) => /^[a-zS] /.test(e)).map((e) => e.slice(2))
+    .filter((f) => !links.some((l) => f === l || f.startsWith(`${l}/`)))
+    .filter((f) => fs.lstatSync(path.join(wt, f), { throwIfNoEntry: false })?.isFile()); // absent: a sparse checkout
+  const out: string[] = [];
+  for (const f of files) {
+    const [was, now] = [await git(wt, ['rev-parse', `:0:${f}`]), await git(wt, ['hash-object', `--path=${f}`, '--', path.join(wt, f)])];
+    if (was.code !== 0 || now.code !== 0 || was.stdout !== now.stdout) out.push(`${f} (edited, but hidden from git: git update-index --no-skip-worktree --no-assume-unchanged ${f})`);
+  }
+  return out;
+}
+
+// What gw and agents' tools put in a session's own folder, beside its repos.
+const TOOL_FILES = new Set(['.claude', '.codex', '.agents', '.agent', '.gemini', '.cursor', '.opencode', '.vscode', '.idea', '.dockerignore', '.DS_Store']);
+const oursInSession = (name: string): boolean => name.startsWith('.gw-') || TOOL_FILES.has(name);
+/** Files in the session's folder that are in no repo and that neither gw nor a tool made
+ *  (an agent's findings.md, say). They can't land, and would go with the folder. */
+export function strayFiles(worktreesRoot: string, sessionId: string, repos: RepoKey[] = ws.repoKeys): string[] {
+  const dir = sessionDir(worktreesRoot, sessionId);
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const mine = new Set(repos.map((r) => r.split('/')[0]));
+  const out: string[] = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (mine.has(e.name) || oursInSession(e.name)) continue;
+    const f = e.isFile() ? path.join(dir, e.name) : e.isDirectory() ? firstFile(path.join(dir, e.name), []) : null;
+    if (f) out.push(path.relative(dir, f));
+  }
+  return out;
+}
+export const strayNote = (files: string[]): string => `the session's own folder: ${files.slice(0, 5).join(', ')}${files.length > 5 ? `, and ${files.length - 5} more` : ''} (outside every repo, so it can't land: move it into a repo's worktree, or somewhere else)`;
+
+/** `git worktree remove`, without --force: git itself refuses when a file changed or appeared,
+ *  at the last moment there is. gw's own links are taken out first. Null, or why it stays. */
+async function removeWorktree(cfg: Workspace['repos'][string], wt: string): Promise<string | null> {
+  for (const rel of cfg.linkPaths) {
+    const at = path.join(wt, rel);
+    const st = fs.lstatSync(at, { throwIfNoEntry: false });
+    const tracked = (await gitOut(wt, ['ls-files', '--', rel])) !== '';
+    if (st && (st.isSymbolicLink() || (path.basename(rel) === 'node_modules' && !tracked))) fs.rmSync(at, { recursive: true, force: true });
+    // Tracked in the repo, and gw never lands a change to it: as it was.
+    if (tracked && (!st || st.isSymbolicLink())) await git(wt, ['checkout', '-q', 'HEAD', '--', rel]);
+  }
+  let r = await git(cfg.dir, ['worktree', 'remove', wt]);
+  // git never removes a worktree with a submodule checked out unless forced; it did not look then.
+  if (r.code !== 0 && /submodule/i.test(r.stderr) && !(await uncommitted(wt, [])).length) r = await git(cfg.dir, ['worktree', 'remove', '--force', wt]);
+  if (r.code === 0) return null;
+  if (fs.existsSync(path.join(wt, '.git'))) linkDeps(cfg, wt); // it stays: with its deps
+  const files = await uncommitted(wt, []);
+  return files.length ? files.slice(0, 5).map((f) => f.trim()).join(', ') : r.stderr.trim().split('\n').pop() || `git worktree remove failed (exit ${r.code})`;
+}
+
+/** Tear a session down: each repo's worktree, its `branch`, then the session's folder.
+ *  It deletes nothing that holds work, whatever the caller checked: a branch whose tip is
+ *  neither on origin/<base> nor in `landed` (repo to commit), a worktree git calls dirty, a
+ *  stray file. Returns what it kept and why; empty: the session is gone. `discard` (abort,
+ *  after asking) throws all of it away. Safe when some repos were never created. */
+export async function removeSession(worktreesRoot: string, sessionId: string, repos: RepoKey[], branch: string, o: { discard?: boolean; landed?: Record<string, string> } = {}): Promise<string[]> {
+  const sdir = sessionDir(worktreesRoot, sessionId);
+  // Never THROUGH a symlink: it could point at the workspace root. Only the link goes.
+  const linked = !!fs.lstatSync(sdir, { throwIfNoEntry: false })?.isSymbolicLink();
+  const work = (repo: RepoKey) => branchWork(ws.repos[repo].dir, branch, ws.repos[repo].base, o.landed?.[repo]);
+  const held: string[] = [];
+  if (!o.discard) {
+    for (const repo of repos) { const w = await work(repo); if (w.held) held.push(`${repo}: ${w.held}`); }
+    const stray = strayFiles(worktreesRoot, sessionId, repos);
+    if (stray.length) held.push(strayNote(stray));
+    if (held.length) return held;
+  }
   for (const repo of repos) {
     const cfg = ws.repos[repo];
     const wt = sessionRepoDir(worktreesRoot, sessionId, repo);
-    if (fs.existsSync(wt)) await git(cfg.dir, ['worktree', 'remove', '--force', wt]);
+    const st = linked ? undefined : fs.lstatSync(wt, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink()) fs.unlinkSync(wt);
+    else if (st && o.discard) await git(cfg.dir, ['worktree', 'remove', '--force', wt]);
+    else if (st && !fs.existsSync(path.join(wt, '.git'))) {
+      const f = st.isDirectory() ? firstFile(wt, cfg.linkPaths.map((l) => path.join(wt, l))) : wt;
+      if (f) { held.push(`${repo}: files in ${wt}, which is no longer a git worktree`); continue; }
+      fs.rmSync(wt, { recursive: true, force: true });
+    } else if (st) {
+      const hidden = await hiddenEdits(wt, cfg.linkPaths);
+      const why = hidden.length ? hidden.join(', ') : await removeWorktree(cfg, wt);
+      if (why) { held.push(`${repo}: ${why}`); continue; }
+    }
     await git(cfg.dir, ['worktree', 'prune']);
-    if (branch) await git(cfg.dir, ['branch', '-D', branch]); // best-effort; ignore if absent
+    const w = o.discard ? null : await work(repo); // a commit made since the look above
+    if (w?.held) { held.push(`${repo}: ${w.held}`); continue; }
+    await git(cfg.dir, ['branch', '-D', branch]); // best-effort; ignore if absent
   }
-  const sdir = sessionDir(worktreesRoot, sessionId);
+  if (held.length) return held;
   try {
-    // Never recurse THROUGH a symlink — it could point at the workspace root, and a
-    // recursive force-delete would then nuke real files. Drop the link itself; only
-    // recursively remove a genuine directory.
-    if (fs.lstatSync(sdir).isSymbolicLink()) fs.unlinkSync(sdir);
-    else fs.rmSync(sdir, { recursive: true, force: true });
+    if (linked) fs.unlinkSync(sdir);
+    else if (o.discard) fs.rmSync(sdir, { recursive: true, force: true });
+    else {
+      const stray = strayFiles(worktreesRoot, sessionId, []);
+      if (stray.length) return [strayNote(stray)];
+      fs.rmSync(sdir, { recursive: true, force: true });
+    }
   } catch { /* already gone */ }
+  return [];
 }
 
 /** All session ids under a worktrees root (dirs that look like a WS id), sorted —

@@ -11,7 +11,9 @@
  *   turn    a turn on this machine (gw run, gate)  action (waited|held|released), turn, mode, uses, cmd, ...
  *   land    `gw done` landed the session           repos (names), landed [{repo, sha, commits, files, added, deleted}],
  *                                                  pr, gate (passed|stamped|skipped), duration_ms,
- *                                                  stamps [{repo, tree, machine, at, cmd}] when a stamp stood in
+ *                                                  stamps [{repo, tree, machine, at, cmd}] when a stamp stood in,
+ *                                                  version: the last line the landHook printed,
+ *                                                  kept: what the session still holds, when it was not removed
  *   fail    `gw done` stopped                      error
  *   abort   `gw abort` discarded the session       unlanded
  *   submit  `gw submit`: gate green, ready to land heads {repo: sha}, bases {repo: origin sha}, checks, note
@@ -161,7 +163,7 @@ export function describeEvent(e: GwEvent): string {
       if (!names.length && !facts.length) return 'done: nothing to land';
       const repos = facts.length ? facts : names.map((repo) => ({ repo }) as { repo: string; sha?: string | null; added?: number; deleted?: number });
       const parts = repos.map((r) => `${r.repo}${r.sha ? ` ${r.sha.slice(0, 7)}` : ''}${r.added !== undefined ? ` +${r.added} -${r.deleted ?? 0}` : ''}`);
-      return `${d.pr ? 'PR opened' : 'landed'}: ${parts.join(', ')}${d.duration_ms ? ` in ${dur(d.duration_ms)}` : ''}${gateNote(d)}`;
+      return `${d.pr ? 'PR opened' : 'landed'}${s('version') ? ` ${s('version')}` : ''}: ${parts.join(', ')}${d.duration_ms ? ` in ${dur(d.duration_ms)}` : ''}${gateNote(d)}`;
     }
     case 'fail':
       return `done FAILED: ${s('error').split('\n')[0]}`;
